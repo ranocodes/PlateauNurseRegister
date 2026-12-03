@@ -492,7 +492,13 @@ def _nurse_admin_data(nurse, request):
         "id": nurse.pk, "nanm_id": nurse.nanm_id, "full_name": nurse.full_name,
         "email": nurse.email, "phone": nurse.phone, "nin_last4": nurse.nin_last4,
         "user_is_active": nurse.user.is_active if nurse.user_id else False,
-        "photo_url": request.build_absolute_uri(nurse.photo.url) if nurse.photo else "",
+        "photo_url": (
+            request.build_absolute_uri(
+                reverse("verify_nurse_photo", args=[nurse.nanm_id])
+            )
+            if nurse.photo and nurse.nanm_id
+            else ""
+        ),
         "licence_number": nurse.licence_number, "licence_expiry": nurse.licence_expiry,
         "specialty": nurse.specialty, "cadre": nurse.cadre,
         "employer_id": nurse.employer_id, "employer": nurse.employer.name,

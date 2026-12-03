@@ -10,22 +10,21 @@ from django.utils import timezone
 from PIL import Image
 
 from registry.models import Employer, Flag, LicenceDocument, Notification, Nurse
-from registry.permissions import HR, OFFICER, SUPER_ADMIN, SUPERVISOR
+from registry.permissions import HR, SUPER_ADMIN, SUPERVISOR
 
 DEMO_PASSWORD = "DemoPass123!"
 DEMO_USERNAMES = {
     "demo_superadmin",
-    "demo_officer1",
-    "demo_officer2",
     "demo_supervisor",
+    "demo_supervisor2",
     "demo_hr1",
     "demo_hr2",
     "demo_nurse",
 }
+LEGACY_DEMO_USERNAMES = {"demo_officer1", "demo_officer2"}
 DEMO_ADMIN_USERNAMES = [
-    "demo_officer1",
-    "demo_officer2",
     "demo_supervisor",
+    "demo_supervisor2",
     "demo_hr1",
     "demo_hr2",
 ]
@@ -156,7 +155,9 @@ class Command(BaseCommand):
                     document.file.delete(save=False)
         demo_nurses.delete()
         Employer.objects.filter(name__in=DEMO_EMPLOYERS).delete()
-        User.objects.filter(username__in=DEMO_USERNAMES).delete()
+        User.objects.filter(
+            username__in=DEMO_USERNAMES | LEGACY_DEMO_USERNAMES
+        ).delete()
         self.stdout.write(self.style.WARNING("Existing demo data deleted."))
 
     def _create_employers(self):
@@ -177,21 +178,15 @@ class Command(BaseCommand):
             email="superadmin@example.test",
             password=DEMO_PASSWORD,
         )
-        officer1 = User.objects.create_user(
-            username="demo_officer1",
-            email="officer1@example.test",
-            password=DEMO_PASSWORD,
-            is_staff=True,
-        )
-        officer2 = User.objects.create_user(
-            username="demo_officer2",
-            email="officer2@example.test",
-            password=DEMO_PASSWORD,
-            is_staff=True,
-        )
         supervisor = User.objects.create_user(
             username="demo_supervisor",
             email="supervisor@example.test",
+            password=DEMO_PASSWORD,
+            is_staff=True,
+        )
+        supervisor2 = User.objects.create_user(
+            username="demo_supervisor2",
+            email="supervisor2@example.test",
             password=DEMO_PASSWORD,
             is_staff=True,
         )
@@ -212,9 +207,8 @@ class Command(BaseCommand):
         )
 
         super_admin.groups.add(Group.objects.get(name=SUPER_ADMIN))
-        officer1.groups.add(Group.objects.get(name=OFFICER))
-        officer2.groups.add(Group.objects.get(name=OFFICER))
         supervisor.groups.add(Group.objects.get(name=SUPERVISOR))
+        supervisor2.groups.add(Group.objects.get(name=SUPERVISOR))
         hr1.groups.add(Group.objects.get(name=HR))
         hr2.groups.add(Group.objects.get(name=HR))
 
@@ -223,9 +217,8 @@ class Command(BaseCommand):
 
         return {
             "super_admin": super_admin,
-            "officer1": officer1,
-            "officer2": officer2,
             "supervisor": supervisor,
+            "supervisor2": supervisor2,
             "hr1": hr1,
             "hr2": hr2,
             "nurse": nurse_user,
@@ -234,8 +227,7 @@ class Command(BaseCommand):
     def _create_nurses(self, employers, users):
         today = timezone.localdate()
         employer_list = list(employers.values())
-        officer = users["officer1"]
-        supervisor = users["supervisor"]
+        reviewer = users["supervisor"]
 
         for index in range(60):
             status, expiry = self._status_and_expiry(index, today)
@@ -264,7 +256,7 @@ class Command(BaseCommand):
                 ward=f"Ward {index % 8 + 1}",
                 record_status=status,
                 consent_at=timezone.now() - timedelta(days=index + 1),
-                created_by=officer,
+                created_by=reviewer,
                 employer_confirmed_at=(
                     timezone.now() - timedelta(days=index)
                     if status
@@ -320,7 +312,7 @@ class Command(BaseCommand):
                 Flag.objects.create(
                     nurse=nurse,
                     reason=f"Demo flag for {status} record.",
-                    raised_by=officer,
+                    raised_by=reviewer,
                 )
 
             if status == Nurse.RecordStatus.APPROVED and expiry <= today + timedelta(days=180):

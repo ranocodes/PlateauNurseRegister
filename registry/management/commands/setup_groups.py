@@ -1,7 +1,7 @@
 from django.contrib.auth.models import Group, Permission
 from django.core.management.base import BaseCommand
 
-from registry.permissions import ALL_GROUPS, HR, OFFICER, SUPER_ADMIN, SUPERVISOR
+from registry.permissions import ALL_GROUPS, HR, SUPER_ADMIN, SUPERVISOR
 
 
 class Command(BaseCommand):
@@ -28,11 +28,12 @@ class Command(BaseCommand):
         hr_codenames = {"view_nurse", "view_employer"}
 
         assignments = {
-            OFFICER: registry_permissions.filter(codename__in={"view_nurse", "view_employer"}),
             SUPERVISOR: registry_permissions.filter(codename__in=supervisor_codenames),
             SUPER_ADMIN: registry_permissions | auditlog_permissions,
             HR: registry_permissions.filter(codename__in=hr_codenames),
         }
+
+        Group.objects.filter(name="Officer").delete()
 
         for group_name in ALL_GROUPS:
             group, _ = Group.objects.get_or_create(name=group_name)

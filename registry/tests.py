@@ -3,7 +3,6 @@ import tempfile
 from datetime import timedelta
 from io import BytesIO, StringIO
 from pathlib import Path
-from types import SimpleNamespace
 
 from auditlog.models import LogEntry
 from cryptography.fernet import Fernet
@@ -27,13 +26,12 @@ from .forms import MAX_UPLOAD_SIZE, _validate_upload
 from .models import Employer, Flag, LicenceDocument, Notification, Nurse, HRRegistrationRequest
 from .permissions import (
     HR,
-    OFFICER,
     SUPER_ADMIN,
     SUPERVISOR,
     can_reveal_nin,
     can_view_nurse_photo,
     filter_employers_for_user,
-    is_officer_or_above,
+    is_reviewer,
     nurses_for_user,
 )
 from .services import reveal_nin, revoke_nurse, suspend_nurse, transition_nurse
@@ -65,7 +63,21 @@ class RegistryTestBase(TestCase):
     @classmethod
     def setUpClass(cls):
         cls._media_root = tempfile.mkdtemp()
-        cls._media_override = override_settings(MEDIA_ROOT=cls._media_root)
+        cls._media_override = override_settings(
+            MEDIA_ROOT=cls._media_root,
+            STORAGES={
+                "default": {
+                    "BACKEND": "django.core.files.storage.FileSystemStorage",
+                    "OPTIONS": {
+                        "location": cls._media_root,
+                        "base_url": settings.MEDIA_URL,
+                    },
+                },
+                "staticfiles": {
+                    "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+                },
+            },
+        )
         cls._media_override.enable()
         super().setUpClass()
 
@@ -92,10 +104,10 @@ class RegistryTestBase(TestCase):
             approved=True,
         )
 
-        cls.officer = User.objects.create_user(
-            username="officer", password="test-pass", is_staff=True
+        cls.reviewer = User.objects.create_user(
+            username="reviewer", password="test-pass", is_staff=True
         )
-        cls.officer.groups.add(Group.objects.get(name=OFFICER))
+        cls.reviewer.groups.add(Group.objects.get(name=SUPERVISOR))
         cls.supervisor = User.objects.create_user(
             username="supervisor", password="test-pass", is_staff=True
         )
@@ -239,12 +251,12 @@ class CryptoAndAuditTests(RegistryTestBase):
             with self.assertRaises(ImproperlyConfigured):
                 get_fernet()
 
-    def test_reveal_nin_is_audited_for_officer(self):
+    def test_reveal_nin_is_audited_for_reviewer(self):
         nurse = self.create_nurse(nin="12345678901")
-        self.assertEqual(reveal_nin(self.officer, nurse), "12345678901")
+        self.assertEqual(reveal_nin(self.reviewer, nurse), "12345678901")
         self.assertTrue(
             LogEntry.objects.filter(
-                actor=self.officer,
+                actor=self.reviewer,
                 action=LogEntry.Action.ACCESS,
             ).exists()
         )
@@ -263,17 +275,17 @@ class CryptoAndAuditTests(RegistryTestBase):
 
 class PermissionTests(RegistryTestBase):
     def test_groups_exist_with_permissions(self):
-        for group_name in (OFFICER, SUPERVISOR, SUPER_ADMIN, HR):
+        for group_name in (SUPERVISOR, SUPER_ADMIN, HR):
             self.assertTrue(Group.objects.filter(name=group_name).exists())
             self.assertGreater(Group.objects.get(name=group_name).permissions.count(), 0)
 
     def test_role_helpers(self):
-        self.assertTrue(can_reveal_nin(self.officer))
+        self.assertTrue(can_reveal_nin(self.reviewer))
         self.assertTrue(can_reveal_nin(self.supervisor))
         self.assertTrue(can_reveal_nin(self.super_admin))
         self.assertFalse(can_reveal_nin(self.hr))
-        self.assertTrue(is_officer_or_above(self.supervisor))
-        self.assertFalse(is_officer_or_above(self.no_group))
+        self.assertTrue(is_reviewer(self.supervisor))
+        self.assertFalse(is_reviewer(self.no_group))
 
     def test_hr_scoping(self):
         own = self.create_nurse(full_name="Own Employer")
@@ -282,7 +294,7 @@ class PermissionTests(RegistryTestBase):
         self.assertEqual(list(nurses_for_user(self.hr)), [own])
         self.assertEqual(list(nurses_for_user(self.other_hr)), [other])
         self.assertEqual(nurses_for_user(self.no_group).count(), 0)
-        self.assertEqual(nurses_for_user(self.officer).count(), 2)
+        self.assertEqual(nurses_for_user(self.reviewer).count(), 2)
         self.assertEqual(list(filter_employers_for_user(self.hr)), [self.employer])
         self.assertEqual(filter_employers_for_user(self.no_group).count(), 0)
 
@@ -290,7 +302,7 @@ class PermissionTests(RegistryTestBase):
         nurse = self.create_nurse()
         self.assertTrue(can_view_nurse_photo(self.hr, nurse))
         self.assertFalse(can_view_nurse_photo(self.other_hr, nurse))
-        self.assertTrue(can_view_nurse_photo(self.officer, nurse))
+        self.assertTrue(can_view_nurse_photo(self.reviewer, nurse))
 
 
 class ProtectedMediaTests(RegistryTestBase):
@@ -326,8 +338,8 @@ class ProtectedMediaTests(RegistryTestBase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_officer_can_view_licence_document(self):
-        self.client.force_login(self.officer)
+    def test_reviewer_can_view_licence_document(self):
+        self.client.force_login(self.reviewer)
         response = self.client.get(
             reverse("registry:protected_document", args=[self.document.pk])
         )
@@ -347,15 +359,15 @@ class ProtectedMediaTests(RegistryTestBase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_path_traversal_is_rejected(self):
-        outside_dir = Path(tempfile.mkdtemp())
-        outside = outside_dir / "secret.txt"
-        outside.write_text("secret", encoding="utf-8")
-        try:
-            with self.assertRaises(Http404):
-                _serve_media(SimpleNamespace(path=str(outside)))
-        finally:
-            shutil.rmtree(outside_dir, ignore_errors=True)
+    def test_unreadable_storage_file_returns_404(self):
+        class MissingFile:
+            name = "missing.jpg"
+
+            def open(self, mode="rb"):
+                raise OSError("missing")
+
+        with self.assertRaises(Http404):
+            _serve_media(MissingFile())
 
 
 class RegistrationTests(RegistryTestBase):
@@ -373,13 +385,13 @@ class RegistrationTests(RegistryTestBase):
         )
         self.assertEqual(response.status_code, 302)
 
-    def test_officer_and_supervisor_are_not_publicly_self_service(self):
+    def test_reviewers_are_not_publicly_self_service(self):
         self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
         self.client.force_login(self.hr)
         self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
 
     def test_valid_registration_creates_pending_nurse_with_consent(self):
-        self.client.force_login(self.officer)
+        self.client.force_login(self.reviewer)
         response = self.client.post(
             reverse("registry:register"),
             self.registration_data(),
@@ -391,7 +403,7 @@ class RegistrationTests(RegistryTestBase):
             reverse("registry:registration_success", args=[nurse.pk]),
         )
         self.assertEqual(nurse.record_status, Nurse.RecordStatus.PENDING)
-        self.assertEqual(nurse.created_by, self.officer)
+        self.assertEqual(nurse.created_by, self.reviewer)
         self.assertIsNotNone(nurse.consent_at)
         self.assertEqual(nurse.get_nin(), "12345678901")
         self.assertTrue(nurse.photo)
@@ -404,7 +416,7 @@ class RegistrationTests(RegistryTestBase):
         self.assertContains(success, "Pending")
 
     def test_consent_is_required(self):
-        self.client.force_login(self.officer)
+        self.client.force_login(self.reviewer)
         data = self.registration_data()
         data.pop("consent")
         response = self.client.post(reverse("registry:register"), data)
@@ -415,7 +427,7 @@ class RegistrationTests(RegistryTestBase):
 
     def test_duplicate_nin_warns_and_can_be_confirmed(self):
         existing = self.create_nurse(nin="11111111111", licence_number="EXISTING-LIC")
-        self.client.force_login(self.officer)
+        self.client.force_login(self.reviewer)
         data = self.registration_data(
             nin="11111111111",
             licence_number="NEW-LIC",
@@ -438,7 +450,7 @@ class RegistrationTests(RegistryTestBase):
 
     def test_duplicate_licence_number_warns(self):
         self.create_nurse(nin="11111111111", licence_number="DUP-LIC")
-        self.client.force_login(self.officer)
+        self.client.force_login(self.reviewer)
         response = self.client.post(
             reverse("registry:register"),
             self.registration_data(nin="22222222222", licence_number="dup-lic"),
@@ -449,7 +461,7 @@ class RegistrationTests(RegistryTestBase):
         self.assertContains(response, "licence number")
 
     def test_no_duplicate_does_not_warn(self):
-        self.client.force_login(self.officer)
+        self.client.force_login(self.reviewer)
         response = self.client.post(
             reverse("registry:register"),
             self.registration_data(nin="33333333333", licence_number="UNIQUE-LIC"),
@@ -499,14 +511,14 @@ class UploadValidationTests(RegistryTestBase):
             _validate_upload(upload, "Selfie", allow_pdf=False)
 
     def test_registration_page_has_camera_and_fallback(self):
-        self.client.force_login(self.officer)
+        self.client.force_login(self.reviewer)
         response = self.client.get(reverse("registry:register"))
         self.assertContains(response, "getUserMedia")
         self.assertContains(response, "capture")
         self.assertContains(response, 'type="file"')
 
     def test_oversized_scan_shows_field_error(self):
-        self.client.force_login(self.officer)
+        self.client.force_login(self.reviewer)
         data = self.registration_data(
             licence_scan=pdf_upload(extra=b"0" * (MAX_UPLOAD_SIZE + 1))
         )
@@ -601,7 +613,7 @@ class AdminTests(RegistryTestBase):
 
         response = self.client.get(other_url)
         self.assertEqual(response.status_code, 302)
-        self.assertIn("/admin/", response["Location"])
+        self.assertIn("/django-admin/", response["Location"])
 
     def test_hr_is_not_allowed_to_edit_from_admin(self):
         nurse = self.create_nurse()
@@ -731,7 +743,7 @@ class HRWorkflowTests(RegistryTestBase):
         registration.refresh_from_db()
         self.assertEqual(registration.status, HRRegistrationRequest.Status.APPROVED)
 
-    def test_officer_and_supervisor_are_not_publicly_self_service(self):
+    def test_reviewers_are_not_publicly_self_service(self):
         self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
         self.client.force_login(self.hr)
         self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
@@ -761,5 +773,5 @@ class SmokeTests(RegistryTestBase):
         from django.test import Client
         client = Client()
         client.force_login(self.super_admin)
-        response = client.get('/admin/')
+        response = client.get('/django-admin/')
         self.assertEqual(response.status_code, 200)

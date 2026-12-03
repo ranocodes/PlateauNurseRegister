@@ -1,6 +1,5 @@
 import mimetypes
 from io import BytesIO
-from pathlib import Path
 
 import qrcode
 from django.conf import settings
@@ -97,16 +96,22 @@ def _serve_media(field_file):
         raise Http404
 
     try:
-        path = Path(field_file.path).resolve()
-    except (NotImplementedError, ValueError) as exc:
+        handle = field_file.open("rb")
+    except (NotImplementedError, OSError, ValueError) as exc:
         raise Http404 from exc
 
-    media_root = Path(settings.MEDIA_ROOT).resolve()
-    if not path.is_relative_to(media_root) or not path.is_file():
-        raise Http404
+    content_type = (
+        mimetypes.guess_type(field_file.name)[0] or "application/octet-stream"
+    )
+    return FileResponse(handle, content_type=content_type)
 
-    content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    return FileResponse(path.open("rb"), content_type=content_type)
+
+def _public_photo_url(request, nurse):
+    if not nurse.photo or not nurse.nanm_id:
+        return ""
+    return request.build_absolute_uri(
+        reverse("registry:public_nurse_photo", args=[nurse.nanm_id])
+    )
 
 
 @csrf_exempt
@@ -136,7 +141,7 @@ def verify(request):
                 "full_name": nurse.full_name,
                 "licence_expiry": nurse.licence_expiry,
                 "employer": nurse.employer.name if nurse.employer else "",
-                "photo_url": request.build_absolute_uri(nurse.photo.url) if nurse.photo else "",
+                "photo_url": _public_photo_url(request, nurse),
             },
         )
 
@@ -153,7 +158,7 @@ def verify(request):
             "full_name": nurse.full_name,
             "licence_expiry": nurse.licence_expiry,
             "employer": nurse.employer.name if nurse.employer else "",
-            "photo_url": request.build_absolute_uri(nurse.photo.url) if nurse.photo else "",
+            "photo_url": _public_photo_url(request, nurse),
         },
     )
 
@@ -175,7 +180,7 @@ def verify_result(request, nanm_id):
             "full_name": nurse.full_name,
             "licence_expiry": nurse.licence_expiry,
             "employer": nurse.employer.name if nurse.employer else "",
-            "photo_url": request.build_absolute_uri(nurse.photo.url) if nurse.photo else "",
+            "photo_url": _public_photo_url(request, nurse),
         },
     )
 
@@ -267,6 +272,7 @@ def card(request, pk):
         "signed": False,
         "signed_url": signed_url,
         "direct_url": direct_url,
+        "photo_url": _public_photo_url(request, nurse),
         "qr_url": request.build_absolute_uri(reverse("registry:nurse_qr", args=[nurse.nanm_id])) if nurse.nanm_id else "",
     }
     return render(request, "card.html", ctx)
@@ -288,6 +294,7 @@ def signed_card(request, token):
                 "signed": True,
                 "signed_url": request.build_absolute_uri(reverse("registry:signed_card", args=[token])),
                 "direct_url": request.build_absolute_uri(reverse("registry:card", args=[nurse.pk])),
+                "photo_url": _public_photo_url(request, nurse),
                 "qr_url": request.build_absolute_uri(reverse("registry:nurse_qr", args=[nurse.nanm_id])) if nurse.nanm_id else "",
             },
         )

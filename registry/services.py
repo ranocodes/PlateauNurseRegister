@@ -34,7 +34,7 @@ ALLOWED_TRANSITIONS = {
 def transition_nurse(actor, nurse, new_status, reason=""):
     """Perform a status transition on a nurse record.
 
-    - `actor` must have officer-or-above permission.
+    - `actor` must have supervisor-or-above permission.
     - Every transition except ``pending -> approved`` requires a non-empty ``reason``.
     - The function is wrapped in ``transaction.atomic()`` and uses
       ``select_for_update()`` to avoid race conditions.

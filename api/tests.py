@@ -1,7 +1,10 @@
+import shutil
+import tempfile
 from datetime import timedelta
 from io import BytesIO
 
 from cryptography.fernet import Fernet
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -30,6 +33,33 @@ def pdf_upload():
 
 @override_settings(NIN_ENCRYPTION_KEY=TEST_KEY)
 class RegistryAPITests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._media_root = tempfile.mkdtemp()
+        cls._storage_override = override_settings(
+            MEDIA_ROOT=cls._media_root,
+            STORAGES={
+                "default": {
+                    "BACKEND": "django.core.files.storage.FileSystemStorage",
+                    "OPTIONS": {
+                        "location": cls._media_root,
+                        "base_url": settings.MEDIA_URL,
+                    },
+                },
+                "staticfiles": {
+                    "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+                },
+            },
+        )
+        cls._storage_override.enable()
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        cls._storage_override.disable()
+        shutil.rmtree(cls._media_root, ignore_errors=True)
+
     def setUp(self):
         self.client = APIClient()
         self.hr_group, _ = Group.objects.get_or_create(name="HR")

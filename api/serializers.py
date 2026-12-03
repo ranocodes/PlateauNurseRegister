@@ -1,3 +1,4 @@
+from django.urls import reverse
 from rest_framework import serializers
 
 from registry.models import Nurse
@@ -28,8 +29,9 @@ class PublicNurseSerializer(serializers.ModelSerializer):
             return ""
         request = self.context.get("request")
         if request is not None:
-            from django.urls import reverse
-            return request.build_absolute_uri(reverse("verify_nurse_photo", args=[obj.nanm_id]))
+            return request.build_absolute_uri(
+                reverse("verify_nurse_photo", args=[obj.nanm_id])
+            )
         return ""
 
     def get_employer(self, obj):
@@ -40,6 +42,7 @@ class NurseProfileSerializer(serializers.ModelSerializer):
     licence_status = serializers.CharField(source="public_licence_status", read_only=True)
     employer = serializers.CharField(source="employer.name", read_only=True)
     employment_confirmed = serializers.SerializerMethodField()
+    photo = serializers.SerializerMethodField()
 
     class Meta:
         model = Nurse
@@ -51,3 +54,13 @@ class NurseProfileSerializer(serializers.ModelSerializer):
 
     def get_employment_confirmed(self, obj):
         return obj.employer_confirmed_at is not None
+
+    def get_photo(self, obj):
+        if not obj.photo or not obj.nanm_id:
+            return ""
+        request = self.context.get("request")
+        if request is None:
+            return reverse("verify_nurse_photo", args=[obj.nanm_id])
+        return request.build_absolute_uri(
+            reverse("verify_nurse_photo", args=[obj.nanm_id])
+        )

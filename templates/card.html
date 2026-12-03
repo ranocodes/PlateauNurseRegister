@@ -15,8 +15,8 @@
 
         <div class="card-body">
           <div class="card-photo">
-            {% if nurse.photo %}
-              <img src="{{ nurse.photo.url }}" alt="{{ nurse.full_name }}">
+            {% if photo_url %}
+              <img src="{{ photo_url }}" alt="{{ nurse.full_name }}">
             {% else %}
               <span>No photo</span>
             {% endif %}
