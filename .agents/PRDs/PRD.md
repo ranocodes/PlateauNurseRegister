@@ -40,7 +40,6 @@ The build target is four days, not four weeks. The MVP is a working Django appli
 | Persona | Description | Technical Comfort | Key Needs | Pain Points |
 |---|---|---|---|---|
 | **Nurse** | Registered nurse or midwife in Plateau State | Low to moderate | Be registered once, prove identity, get an ID, receive expiry reminders | No existing record; fears impersonation; misses expiry |
-| **Field Officer** | NANNM staff running ward-by-ward drives | Moderate | Register nurses quickly, capture documents and selfie, work a review queue | Paper forms, duplicates, slow review |
 | **Supervisor** | Senior NANNM officer | Moderate | Resolve flagged cases, suspend or revoke IDs | No visibility into officer decisions |
 | **Super Admin** | System owner / NANNM IT lead | High | Manage users, export data, view audit log, configure system | No system of record |
 | **Hospital HR** | Approved HR staff at hospitals | Moderate | Confirm employment, check a nurse's verified profile | Cannot tell fake from real |
