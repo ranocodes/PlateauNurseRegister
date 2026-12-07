@@ -58,14 +58,6 @@ def _validate_upload(upload, label, allow_pdf):
     return upload
 
 
-class ReasonForm(forms.Form):
-    reason = forms.CharField(
-        label="Reason",
-        widget=forms.Textarea(attrs={"rows": 3, "placeholder": "Enter the reason for this action"}),
-        strip=False,
-    )
-
-
 class NurseRegistrationForm(forms.ModelForm):
     custom_employer_name = forms.CharField(max_length=255, required=False)
     nin = forms.CharField(

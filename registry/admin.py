@@ -1,11 +1,11 @@
 from django.contrib import admin, messages
 from django.http import HttpResponse
+from django.shortcuts import redirect
 from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.utils.html import format_html
 from django.utils import timezone
 
-from .forms import ReasonForm
 from .models import Employer, Flag, LicenceDocument, Notification, Nurse, HRRegistrationRequest
 from .permissions import is_hr
 from .services import approve_nurse, flag_nurse, reject_nurse
@@ -171,7 +171,7 @@ class NurseAdmin(admin.ModelAdmin):
         if request.POST.get("post") == "yes":
             approve_nurse(request.user, nurse.pk)
             messages.success(request, "Nurse approved and NANNM ID issued.")
-            return redirect("registry:nurse_detail", pk=nurse.pk)
+            return redirect("admin:registry_nurse_change", object_id=nurse.pk)
         return TemplateResponse(
             request,
             "admin_review_confirm.html",
@@ -191,7 +191,7 @@ class NurseAdmin(admin.ModelAdmin):
                     continue
                 reject_nurse(request.user, nurse.pk, reason)
             messages.success(request, "Selected nurses rejected.")
-            return redirect("registry:nurse_changelist")
+            return redirect("admin:registry_nurse_changelist")
         return TemplateResponse(
             request,
             "admin_review_confirm.html",
@@ -211,7 +211,7 @@ class NurseAdmin(admin.ModelAdmin):
                     continue
                 flag_nurse(request.user, nurse.pk, reason)
             messages.success(request, "Selected nurses flagged.")
-            return redirect("registry:nurse_changelist")
+            return redirect("admin:registry_nurse_changelist")
         return TemplateResponse(
             request,
             "admin_review_confirm.html",

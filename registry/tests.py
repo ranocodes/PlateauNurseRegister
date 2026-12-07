@@ -20,6 +20,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
+from rest_framework.test import APIClient
 
 from .crypto import decrypt_nin, encrypt_nin, get_fernet, hash_nin
 from .forms import MAX_UPLOAD_SIZE, _validate_upload
@@ -371,104 +372,125 @@ class ProtectedMediaTests(RegistryTestBase):
 
 
 class RegistrationTests(RegistryTestBase):
-    def test_anonymous_is_redirected_to_login(self):
+    def test_legacy_registration_route_redirects_to_react(self):
         response = self.client.get(reverse("registry:register"))
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Register")
-
-    def test_hr_cannot_open_or_submit_registration(self):
-        self.client.force_login(self.hr)
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(),
-        )
-        self.assertEqual(response.status_code, 302)
-
-    def test_reviewers_are_not_publicly_self_service(self):
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-        self.client.force_login(self.hr)
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-
-    def test_valid_registration_creates_pending_nurse_with_consent(self):
-        self.client.force_login(self.reviewer)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(),
-        )
-
-        nurse = Nurse.objects.get(full_name="New Nurse")
         self.assertRedirects(
             response,
-            reverse("registry:registration_success", args=[nurse.pk]),
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
         )
+
+    def test_hr_cannot_submit_legacy_registration(self):
+        self.client.force_login(self.hr)
+        response = self.client.post(
+            reverse("registry:register"),
+            self.registration_data(),
+        )
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
+        )
+        self.assertFalse(Nurse.objects.filter(full_name="New Nurse").exists())
+
+    def test_registration_success_redirects_to_dashboard(self):
+        nurse = self.create_nurse()
+        response = self.client.get(
+            reverse("registry:registration_success", args=[nurse.pk])
+        )
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/dashboard",
+            fetch_redirect_response=False,
+        )
+
+    def test_api_registration_creates_pending_nurse_with_consent(self):
+        client = APIClient()
+        data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
+        )
+        response = client.post("/api/v1/register/", data, format="multipart")
+
+        self.assertEqual(response.status_code, 201)
+        nurse = Nurse.objects.get(full_name="New Nurse")
         self.assertEqual(nurse.record_status, Nurse.RecordStatus.PENDING)
-        self.assertEqual(nurse.created_by, self.reviewer)
         self.assertIsNotNone(nurse.consent_at)
         self.assertEqual(nurse.get_nin(), "12345678901")
         self.assertTrue(nurse.photo)
         self.assertEqual(nurse.documents.count(), 1)
 
-        success = self.client.get(
-            reverse("registry:registration_success", args=[nurse.pk])
+    def test_api_registration_requires_consent(self):
+        client = APIClient()
+        data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
         )
-        self.assertContains(success, nurse.reference)
-        self.assertContains(success, "Pending")
-
-    def test_consent_is_required(self):
-        self.client.force_login(self.reviewer)
-        data = self.registration_data()
         data.pop("consent")
-        response = self.client.post(reverse("registry:register"), data)
+        response = client.post("/api/v1/register/", data, format="multipart")
 
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "consent before registering")
+        self.assertEqual(response.status_code, 400)
         self.assertFalse(Nurse.objects.filter(full_name="New Nurse").exists())
 
-    def test_duplicate_nin_warns_and_can_be_confirmed(self):
+    def test_api_duplicate_nin_warns_and_can_be_confirmed(self):
         existing = self.create_nurse(nin="11111111111", licence_number="EXISTING-LIC")
-        self.client.force_login(self.reviewer)
+        client = APIClient()
         data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
             nin="11111111111",
             licence_number="NEW-LIC",
         )
 
-        response = self.client.post(reverse("registry:register"), data)
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Possible duplicate")
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("confirm_duplicate", response.data)
         self.assertEqual(Nurse.objects.count(), 1)
 
         data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
             nin="11111111111",
             licence_number="NEW-LIC",
             confirm_duplicate="on",
         )
-        response = self.client.post(reverse("registry:register"), data)
-        self.assertEqual(response.status_code, 302)
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 201)
         self.assertEqual(Nurse.objects.count(), 2)
         self.assertNotEqual(Nurse.objects.get(full_name="New Nurse").pk, existing.pk)
 
-    def test_duplicate_licence_number_warns(self):
+    def test_api_duplicate_licence_number_warns(self):
         self.create_nurse(nin="11111111111", licence_number="DUP-LIC")
-        self.client.force_login(self.reviewer)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(nin="22222222222", licence_number="dup-lic"),
+        client = APIClient()
+        response = client.post(
+            "/api/v1/register/",
+            self.registration_data(
+                email="new@example.test",
+                password="SecurePass123!",
+                nin="22222222222",
+                licence_number="dup-lic",
+            ),
+            format="multipart",
         )
 
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Possible duplicate")
-        self.assertContains(response, "licence number")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("confirm_duplicate", response.data)
+        self.assertEqual(Nurse.objects.count(), 1)
 
-    def test_no_duplicate_does_not_warn(self):
-        self.client.force_login(self.reviewer)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(nin="33333333333", licence_number="UNIQUE-LIC"),
-            follow=True,
+    def test_api_no_duplicate_creates_nurse(self):
+        client = APIClient()
+        response = client.post(
+            "/api/v1/register/",
+            self.registration_data(
+                email="new@example.test",
+                password="SecurePass123!",
+                nin="33333333333",
+                licence_number="UNIQUE-LIC",
+            ),
+            format="multipart",
         )
-        self.assertEqual(response.status_code, 200)
-        self.assertNotContains(response, "Possible duplicate")
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(Nurse.objects.filter(full_name="New Nurse").exists())
 
 
 class UploadValidationTests(RegistryTestBase):
@@ -510,21 +532,24 @@ class UploadValidationTests(RegistryTestBase):
         with self.assertRaisesMessage(Exception, "not a valid image"):
             _validate_upload(upload, "Selfie", allow_pdf=False)
 
-    def test_registration_page_has_camera_and_fallback(self):
-        self.client.force_login(self.reviewer)
+    def test_legacy_registration_page_redirects_to_react(self):
         response = self.client.get(reverse("registry:register"))
-        self.assertContains(response, "getUserMedia")
-        self.assertContains(response, "capture")
-        self.assertContains(response, 'type="file"')
-
-    def test_oversized_scan_shows_field_error(self):
-        self.client.force_login(self.reviewer)
-        data = self.registration_data(
-            licence_scan=pdf_upload(extra=b"0" * (MAX_UPLOAD_SIZE + 1))
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
         )
-        response = self.client.post(reverse("registry:register"), data)
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "10 MB or smaller")
+
+    def test_oversized_scan_returns_field_error(self):
+        client = APIClient()
+        data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
+            licence_scan=pdf_upload(extra=b"0" * (MAX_UPLOAD_SIZE + 1)),
+        )
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("10 MB or smaller", str(response.data))
         self.assertFalse(Nurse.objects.filter(full_name="New Nurse").exists())
 
 
@@ -705,7 +730,7 @@ class AdminTests(RegistryTestBase):
 
 
 class HRWorkflowTests(RegistryTestBase):
-    def test_hr_self_registration_creates_pending_request(self):
+    def test_legacy_hr_registration_route_redirects_without_creating_request(self):
         response = self.client.post(
             reverse("registry:hr_registration"),
             {
@@ -717,7 +742,28 @@ class HRWorkflowTests(RegistryTestBase):
                 "password": "StrongPass123!",
             },
         )
-        self.assertEqual(response.status_code, 302)
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/hospital/register",
+            fetch_redirect_response=False,
+        )
+        self.assertFalse(
+            HRRegistrationRequest.objects.filter(email="hr@plateauhospital.test").exists()
+        )
+
+    def test_hr_registration_api_creates_pending_request(self):
+        response = self.client.post(
+            "/api/v1/hr/register/",
+            {
+                "email": "hr@plateauhospital.test",
+                "hospital_name": "Plateau Health Centre",
+                "employer_type": Employer.Type.HOSPITAL,
+                "lga": "Jos North",
+                "contact_email": "contact@plateauhospital.test",
+                "password": "StrongPass123!",
+            },
+        )
+        self.assertEqual(response.status_code, 201)
         self.assertTrue(
             HRRegistrationRequest.objects.filter(email="hr@plateauhospital.test", status=HRRegistrationRequest.Status.PENDING).exists()
         )
@@ -732,11 +778,19 @@ class HRWorkflowTests(RegistryTestBase):
             password="StrongPass123!",
         )
         self.client.force_login(self.super_admin)
+        legacy_response = self.client.get(
+            reverse("registry:approve_hr_registration", args=[registration.pk])
+        )
+        self.assertRedirects(
+            legacy_response,
+            f"{settings.FRONTEND_BASE_URL}/admin/hr-users?tab=review",
+            fetch_redirect_response=False,
+        )
         response = self.client.post(
-            reverse("registry:approve_hr_registration", args=[registration.pk]),
+            f"/api/v1/admin/hr-registrations/{registration.pk}/",
             {"action": "approve"},
         )
-        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.status_code, 200)
         user = User.objects.get(username="approvedhr")
         self.assertTrue(user.groups.filter(name=HR).exists())
         self.assertTrue(user.employers.filter(name="Approved Hospital").exists())
@@ -744,17 +798,20 @@ class HRWorkflowTests(RegistryTestBase):
         self.assertEqual(registration.status, HRRegistrationRequest.Status.APPROVED)
 
     def test_reviewers_are_not_publicly_self_service(self):
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-        self.client.force_login(self.hr)
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
+        response = self.client.get(reverse("registry:register"))
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
+        )
 
     def test_hr_can_verify_any_nurse_by_explicit_id(self):
         nurse = self.create_nurse(full_name="Other Employer Nurse", employer=self.other_employer, nanm_id="PLT-NUR-999999", record_status=Nurse.RecordStatus.APPROVED)
         self.client.force_login(self.hr)
-        response = self.client.get(reverse("registry:verify"), {"nanm_id": nurse.nanm_id})
+        response = self.client.get(f"/api/v1/verify/{nurse.nanm_id}/")
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, nurse.full_name)
-        self.assertContains(response, nurse.nanm_id)
+        self.assertEqual(response.json()["full_name"], nurse.full_name)
+        self.assertEqual(response.json()["nanm_id"], nurse.nanm_id)
 
 
 
@@ -766,7 +823,11 @@ class SmokeTests(RegistryTestBase):
         from django.test import Client
         client = Client()
         response = client.get('/verify/')
-        self.assertEqual(response.status_code, 200)
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/verify",
+            fetch_redirect_response=False,
+        )
     
     def test_admin_access(self):
         """Test admin access."""

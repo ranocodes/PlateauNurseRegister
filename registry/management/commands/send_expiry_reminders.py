@@ -69,11 +69,14 @@ class Command(BaseCommand):
 
     def send_email(self, nurse, notification):
         from django.core.mail import send_mail
-        from django.template.loader import render_to_string
 
-        message = render_to_string(
-            "email/expiry_reminder.txt",
-            {"nurse": nurse, "days_remaining": (nurse.licence_expiry - timezone.localdate()).days},
+        days_remaining = (nurse.licence_expiry - timezone.localdate()).days
+        message = (
+            f"Hello {nurse.full_name},\n\n"
+            f"Your nursing licence expires on {nurse.licence_expiry:%d %B %Y} "
+            f"({days_remaining} days remaining).\n\n"
+            "Please renew your licence with the Plateau State NANNM office before "
+            "the expiry date.\n"
         )
         send_mail(
             "Nurse licence expiry reminder",
