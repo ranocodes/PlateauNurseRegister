@@ -226,3 +226,5 @@ __marimo__/
 # Project runtime artifacts
 media/
 staticfiles/
+
+backups/

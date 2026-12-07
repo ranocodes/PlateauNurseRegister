@@ -1575,3 +1575,58 @@ def admin_supervisors(request, pk=None):
     )
     return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
                      "last_name": user.last_name, "is_active": user.is_active}, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def admin_backup_initiate(request):
+    _require_super_admin(request.user)
+    from registry.backup import create_backup_job
+
+    job = create_backup_job(request.user)
+    return Response(
+        {"id": job["id"], "status": job["status"], "filename": job["filename"]},
+        status=status.HTTP_202_ACCEPTED,
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def admin_backup_status(request, backup_id):
+    _require_super_admin(request.user)
+    from registry.backup import get_backup_job
+
+    job = get_backup_job(backup_id)
+    if not job:
+        raise NotFound("Backup not found.")
+    return Response(
+        {
+            "id": job.get("id"),
+            "status": job.get("status"),
+            "filename": job.get("filename", ""),
+            "size": job.get("size", 0),
+            "error": job.get("error", ""),
+            "created_at": job.get("created_at"),
+            "completed_at": job.get("completed_at"),
+        }
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def admin_backup_download(request, backup_id):
+    _require_super_admin(request.user)
+    from registry.backup import get_backup_zip_path
+
+    path, job = get_backup_zip_path(backup_id)
+    if not path:
+        raise NotFound("Backup is not ready for download.")
+    response = FileResponse(
+        open(path, "rb"),
+        content_type="application/zip",
+        as_attachment=True,
+        filename=job.get("filename") or path.name,
+    )
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response

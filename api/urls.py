@@ -42,4 +42,7 @@ urlpatterns = [
     path("hr/employers/", views.employer_options, name="employer_options"),
     path("admin/hr-registrations/", views.hr_review_queue, name="hr_review_queue"),
     path("admin/hr-registrations/<int:pk>/", views.review_hr_registration, name="review_hr_registration"),
+    path("admin/backup/initiate/", views.admin_backup_initiate, name="admin_backup_initiate"),
+    path("admin/backup/status/<str:backup_id>/", views.admin_backup_status, name="admin_backup_status"),
+    path("admin/backup/download/<str:backup_id>/", views.admin_backup_download, name="admin_backup_download"),
 ]

@@ -667,6 +667,10 @@ class AdminTests(RegistryTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, "Export selected nurses as CSV")
 
+    @override_settings(
+        RATELIMIT_ENABLE=False,
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    )
     def test_expiry_reminder_command_is_deduplicated(self):
         nurse = self.create_nurse(
             full_name="Reminder Nurse",
