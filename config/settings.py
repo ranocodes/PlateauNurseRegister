@@ -14,7 +14,11 @@ SECRET_KEY = env("DJANGO_SECRET_KEY", default="")
 DEBUG = env.bool("DJANGO_DEBUG", default=False)
 if not SECRET_KEY:
     raise RuntimeError("DJANGO_SECRET_KEY must be configured before starting Django.")
-ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["localhost", "127.0.0.1", "testserver"])
+ALLOWED_HOSTS = [
+    'plateaunurseregister.pxxlspace.cv',
+    'localhost',
+    '127.0.0.1',
+]
 CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
 FRONTEND_ORIGINS = env.list(
     "FRONTEND_ORIGINS",
