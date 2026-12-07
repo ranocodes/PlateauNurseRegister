@@ -312,13 +312,11 @@ def register_nurse(request):
     )
 
 
-@api_view(["GET"])
-@permission_classes([IsAuthenticated])
-def current_user(request):
+def _user_payload(request):
     user = request.user
     nurse = getattr(user, "nurse_profile", None)
     employers = list(user.employers.values("id", "name", "type", "lga", "contact_email", "approved")) if is_hr(user) else []
-    return Response({
+    return {
         "id": user.pk,
         "email": user.email,
         "first_name": user.first_name,
@@ -326,7 +324,29 @@ def current_user(request):
         "role": "hr" if is_hr(user) else ("super_admin" if is_super_admin(user) else "supervisor" if user.groups.filter(name=SUPERVISOR).exists() else "reviewer" if is_staff_reviewer(user) else "nurse" if nurse else "user"),
         "nurse": NurseProfileSerializer(nurse, context={"request": request}).data if nurse else None,
         "employers": employers,
-    })
+    }
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def current_user(request):
+    if request.method == "PATCH":
+        user = request.user
+        if not (is_super_admin(user) or is_supervisor(user) or is_hr(user)):
+            raise PermissionDenied("Only staff accounts can edit these details here.")
+        if "email" in request.data:
+            email = serializers.EmailField().run_validation(request.data["email"]).strip().lower()
+            if User.objects.exclude(pk=user.pk).filter(email__iexact=email).exists() or User.objects.exclude(pk=user.pk).filter(username__iexact=email).exists():
+                raise ValidationError({"email": "Another account already uses this email."})
+            user.email = email
+            user.username = email
+        if "first_name" in request.data:
+            user.first_name = str(request.data.get("first_name") or "").strip()
+        if "last_name" in request.data:
+            user.last_name = str(request.data.get("last_name") or "").strip()
+        user.save()
+        return Response(_user_payload(request))
+    return Response(_user_payload(request))
 
 
 @api_view(["GET", "PATCH"])
