@@ -1,20 +1,24 @@
-from django.contrib.auth import authenticate, get_user_model, update_session_auth_hash
-from django.contrib.auth.tokens import default_token_generator
-from django.contrib.auth.password_validation import validate_password
-from django.core.mail import send_mail
+import csv
 import smtplib
+
 from django.conf import settings
-from django.utils.encoding import force_bytes, force_str
-from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
-from django.http import FileResponse
-from django_ratelimit.decorators import ratelimit
+from django.contrib.auth import authenticate, get_user_model, update_session_auth_hash
 from django.contrib.auth.models import Group
-from django.db import transaction
+from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.tokens import default_token_generator
 from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.mail import send_mail
+from django.core.paginator import EmptyPage, Paginator
+from django.db import transaction
+from django.db.models import Count, Q
+from django.http import FileResponse, HttpResponse
 from django.urls import reverse
 from django.utils.dateparse import parse_date
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from django.utils import timezone
+from django_ratelimit.decorators import ratelimit
 from rest_framework import serializers, status
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import api_view, permission_classes
@@ -23,9 +27,25 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from registry.forms import HRRegistrationForm, NurseRegistrationForm
 from registry.models import Employer, HRRegistrationRequest, LicenceDocument, Nurse
-from registry.permissions import HR, SUPER_ADMIN, SUPERVISOR, is_hr, is_staff_reviewer, is_super_admin, nurses_for_user
+from registry.permissions import (
+    HR,
+    SUPER_ADMIN,
+    SUPERVISOR,
+    is_hr,
+    is_staff_reviewer,
+    is_super_admin,
+    nurses_for_user,
+)
+from registry.services import confirm_employment as confirm_employment_service
+from registry.services import reject_employment as reject_employment_service
 from registry.services import transition_nurse
-from .serializers import NurseProfileSerializer, PublicNurseSerializer
+from .serializers import (
+    AdminEmployerSerializer,
+    NurseProfileSerializer,
+    NurseProfileUpdateSerializer,
+    NurseResubmissionSerializer,
+    PublicNurseSerializer,
+)
 
 
 @api_view(["GET"])
@@ -37,6 +57,61 @@ def verify_nurse(request, nanm_id):
         raise NotFound({"detail": "Not registered"}) from exc
     serializer = PublicNurseSerializer(nurse, context={"request": request})
     return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def card_detail(request, token):
+    try:
+        payload = signing.loads(
+            token,
+            salt=settings.CARD_LINK_SALT,
+            max_age=settings.CARD_LINK_MAX_AGE,
+        )
+        nurse = Nurse.objects.select_related("employer").get(
+            pk=payload.get("nurse_id")
+        )
+    except (
+        AttributeError,
+        KeyError,
+        Nurse.DoesNotExist,
+        signing.BadSignature,
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise ValidationError(
+            {"detail": "Card link is invalid or expired."}
+        ) from exc
+
+    photo_url = ""
+    qr_url = ""
+    if nurse.nanm_id:
+        qr_url = request.build_absolute_uri(
+            reverse("registry:nurse_qr", args=[nurse.nanm_id])
+        )
+        if nurse.photo:
+            photo_url = request.build_absolute_uri(
+                reverse("verify_nurse_photo", args=[nurse.nanm_id])
+            )
+
+    direct_url = f"{settings.FRONTEND_BASE_URL}/card/{token}"
+    return Response(
+        {
+            "nanm_id": nurse.nanm_id,
+            "full_name": nurse.full_name,
+            "licence_expiry": (
+                nurse.licence_expiry.isoformat() if nurse.licence_expiry else None
+            ),
+            "status": nurse.public_licence_status,
+            "colour": nurse.licence_status_band,
+            "employer": nurse.employer.name if nurse.employer_id else "",
+            "photo_url": photo_url,
+            "qr_url": qr_url,
+            "signed": True,
+            "direct_url": direct_url,
+        },
+        status=status.HTTP_200_OK,
+    )
 
 
 @api_view(["GET"])
@@ -156,6 +231,25 @@ def confirm_password_reset(request, uidb64, token):
     return Response({"detail": "Password updated. Sign in with your new password."})
 
 
+def _document_file_response(document):
+    from mimetypes import guess_type
+
+    if not document.file:
+        raise NotFound("Document is unavailable.")
+    try:
+        file_handle = document.file.open("rb")
+    except (OSError, ValueError) as exc:
+        raise NotFound("Document is unavailable.") from exc
+    response = FileResponse(
+        file_handle,
+        content_type=guess_type(document.file.name)[0] or "application/octet-stream",
+    )
+    response["Content-Disposition"] = "inline"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def admin_document_content(request, pk):
@@ -165,16 +259,7 @@ def admin_document_content(request, pk):
     document = LicenceDocument.objects.select_related("nurse").filter(pk=pk).first()
     if not document:
         raise NotFound("Document not found.")
-    from mimetypes import guess_type
-    try:
-        file_handle = document.file.open("rb")
-    except (OSError, ValueError) as exc:
-        raise NotFound("Document is unavailable.") from exc
-    response = FileResponse(file_handle, content_type=guess_type(document.file.name)[0] or "application/octet-stream")
-    response["Content-Disposition"] = "inline"
-    response["X-Content-Type-Options"] = "nosniff"
-    response["Cache-Control"] = "private, no-store"
-    return response
+    return _document_file_response(document)
 
 
 @api_view(["POST"])
@@ -244,12 +329,142 @@ def current_user(request):
     })
 
 
-@api_view(["GET"])
+@api_view(["GET", "PATCH"])
 @permission_classes([IsAuthenticated])
 def nurse_profile(request):
     nurse = getattr(request.user, "nurse_profile", None)
     if not nurse:
         raise PermissionDenied("This account has no nurse profile.")
+    if request.method == "PATCH":
+        allowed_fields = {"full_name", "phone", "ward", "cadre", "photo"}
+        unsupported_fields = set(request.data) - allowed_fields
+        if unsupported_fields:
+            raise ValidationError(
+                {
+                    field: "This profile detail cannot be changed here."
+                    for field in sorted(unsupported_fields)
+                }
+            )
+        serializer = NurseProfileUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        changes = serializer.validated_data
+        for field, value in changes.items():
+            setattr(nurse, field, value)
+        nurse.save(update_fields=[*changes.keys(), "updated_at"])
+        return Response(
+            NurseProfileSerializer(nurse, context={"request": request}).data
+        )
+    return Response(NurseProfileSerializer(nurse, context={"request": request}).data)
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
+def resubmit_nurse(request):
+    nurse = getattr(request.user, "nurse_profile", None)
+    if not nurse:
+        raise PermissionDenied("This account has no nurse profile.")
+    if nurse.record_status not in {
+        Nurse.RecordStatus.CORRECTIONS_REQUESTED,
+        Nurse.RecordStatus.REJECTED,
+    }:
+        raise PermissionDenied("Your application is not currently open for corrections.")
+
+    serializer = NurseResubmissionSerializer(
+        data=request.data,
+        partial=True,
+        context={"nurse": nurse},
+    )
+    serializer.is_valid(raise_exception=True)
+    changes = serializer.validated_data
+
+    editable_fields = {
+        "full_name",
+        "phone",
+        "nin",
+        "licence_number",
+        "licence_expiry",
+        "specialty",
+        "cadre",
+        "employer",
+        "custom_employer_name",
+        "ward",
+        "licence_scan",
+        "selfie",
+    }
+    flagged_fields = {
+        item["field_name"]
+        for item in NurseProfileSerializer(nurse).data.get("flagged_fields", [])
+    }
+    allowed_fields = editable_fields if not flagged_fields else flagged_fields | {
+        "custom_employer_name"
+    }
+    unsupported_fields = set(changes) - allowed_fields
+    if unsupported_fields:
+        raise ValidationError(
+            {
+                field: "This detail was not requested for correction."
+                for field in sorted(unsupported_fields)
+            }
+        )
+
+    if "employer" in changes or "custom_employer_name" in changes:
+        custom_name = (changes.get("custom_employer_name") or "").strip()
+        employer_id = (changes.get("employer") or "").strip()
+        if not custom_name and not employer_id and "employer" in flagged_fields:
+            raise ValidationError(
+                {"employer": "Choose an employer or enter its name."}
+            )
+        if custom_name:
+            employer, _ = Employer.objects.get_or_create(
+                name=custom_name,
+                defaults={"type": Employer.Type.HOSPITAL, "lga": ""},
+            )
+            nurse.employer = employer
+        elif employer_id:
+            nurse.employer = Employer.objects.get(pk=employer_id, approved=True)
+
+    update_fields = []
+    for field in (
+        "full_name",
+        "phone",
+        "licence_number",
+        "licence_expiry",
+        "specialty",
+        "cadre",
+        "ward",
+    ):
+        if field in changes:
+            setattr(nurse, field, changes[field])
+            update_fields.append(field)
+    if "nin" in changes:
+        nurse.set_nin(changes["nin"])
+        update_fields.extend(["nin_encrypted", "nin_last4", "nin_hash"])
+    if "selfie" in changes:
+        nurse.photo = changes["selfie"]
+        update_fields.append("photo")
+    if "employer" in changes or "custom_employer_name" in changes:
+        update_fields.append("employer")
+
+    with transaction.atomic():
+        if "licence_scan" in changes:
+            LicenceDocument.objects.create(
+                nurse=nurse,
+                file=changes["licence_scan"],
+                document_type=LicenceDocument.DocumentType.INITIAL,
+            )
+        nurse.record_status = Nurse.RecordStatus.PENDING
+        nurse.review_feedback = {}
+        nurse.general_comment = ""
+        nurse.save(
+            update_fields=[
+                *update_fields,
+                "record_status",
+                "review_feedback",
+                "general_comment",
+                "updated_at",
+            ]
+        )
+
     return Response(NurseProfileSerializer(nurse, context={"request": request}).data)
 
 
@@ -270,9 +485,23 @@ def confirm_employment(request, pk):
     nurse = nurses_for_user(request.user).filter(pk=pk).first()
     if not nurse:
         raise NotFound("Nurse not found for your employer.")
-    nurse.employer_confirmed_at = timezone.now()
-    nurse.employer_confirmed_by = request.user
-    nurse.save(update_fields=["employer_confirmed_at", "employer_confirmed_by", "updated_at"])
+    nurse = confirm_employment_service(request.user, nurse.pk)
+    return Response(NurseProfileSerializer(nurse, context={"request": request}).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def reject_employment(request, pk):
+    if not is_hr(request.user):
+        raise PermissionDenied
+    nurse = nurses_for_user(request.user).filter(pk=pk).first()
+    if not nurse:
+        raise NotFound("Nurse not found for your employer.")
+    nurse = reject_employment_service(
+        request.user,
+        nurse.pk,
+        request.data.get("reason", ""),
+    )
     return Response(NurseProfileSerializer(nurse, context={"request": request}).data)
 
 
@@ -308,9 +537,77 @@ def nurse_activity(request):
     nurse = getattr(request.user, "nurse_profile", None)
     if not nurse:
         raise PermissionDenied
-    documents = list(nurse.documents.values("id", "document_type", "uploaded_at", "decision", "reason", "proposed_expiry"))
-    reminders = list(nurse.notifications.values("id", "type", "licence_expiry", "sent_at", "status"))
+    documents = list(nurse.documents.values(
+        "id", "document_type", "uploaded_at", "decision", "reason",
+        "proposed_expiry", "read_at",
+    ))
+    reminders = list(nurse.notifications.values(
+        "id", "type", "licence_expiry", "sent_at", "status", "read_at",
+    ))
     return Response({"documents": documents, "notifications": reminders})
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def nurse_document_content(request, pk):
+    nurse = getattr(request.user, "nurse_profile", None)
+    if not nurse:
+        raise PermissionDenied
+    document = LicenceDocument.objects.filter(pk=pk, nurse=nurse).first()
+    if not document:
+        raise NotFound("Document not found.")
+    return _document_file_response(document)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def hr_document_content(request, pk):
+    if not is_hr(request.user):
+        raise PermissionDenied
+    nurse_ids = nurses_for_user(request.user).values_list("pk", flat=True)
+    document = LicenceDocument.objects.filter(pk=pk, nurse_id__in=nurse_ids).first()
+    if not document:
+        raise NotFound("Document not found for your employer.")
+    return _document_file_response(document)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def mark_nurse_notifications_read(request):
+    nurse = getattr(request.user, "nurse_profile", None)
+    if not nurse:
+        raise PermissionDenied
+
+    notification_ids = request.data.get("notification_ids")
+    document_ids = request.data.get("document_ids")
+    for field, values in (
+        ("notification_ids", notification_ids),
+        ("document_ids", document_ids),
+    ):
+        if values is not None and (
+            not isinstance(values, list)
+            or any(type(value) is not int or value < 1 for value in values)
+        ):
+            raise ValidationError({field: "Provide a list of positive record IDs."})
+
+    read_at = timezone.now()
+    notifications = nurse.notifications.filter(read_at__isnull=True)
+    documents = nurse.documents.filter(read_at__isnull=True)
+    mark_all = notification_ids is None and document_ids is None
+    if not mark_all and notification_ids is None:
+        notifications = notifications.none()
+    elif notification_ids is not None:
+        notifications = notifications.filter(pk__in=notification_ids)
+    if not mark_all and document_ids is None:
+        documents = documents.none()
+    elif document_ids is not None:
+        documents = documents.filter(pk__in=document_ids)
+    return Response(
+        {
+            "updated_notifications": notifications.update(read_at=read_at),
+            "updated_documents": documents.update(read_at=read_at),
+        }
+    )
 
 
 @api_view(["GET"])
@@ -388,18 +685,16 @@ def admin_dashboard_summary(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def nurse_card(request):
-    from django.conf import settings
     nurse = getattr(request.user, "nurse_profile", None)
     if not nurse:
         raise PermissionDenied
     if nurse.record_status != Nurse.RecordStatus.APPROVED or not nurse.nanm_id:
         return Response({"available": False, "record_status": nurse.record_status}, status=status.HTTP_200_OK)
     token = signing.dumps({"nurse_id": nurse.pk}, salt=settings.CARD_LINK_SALT)
-    signed_path = reverse("registry:signed_card", args=[token])
     verify_path = reverse("registry:nurse_qr", args=[nurse.nanm_id])
     return Response({
         "available": True,
-        "signed_url": request.build_absolute_uri(signed_path),
+        "signed_url": f"{settings.FRONTEND_BASE_URL}/card/{token}",
         "qr_url": request.build_absolute_uri(verify_path),
         "nurse": NurseProfileSerializer(nurse, context={"request": request}).data,
     })
@@ -488,6 +783,7 @@ def _as_bool(value):
 
 
 def _nurse_admin_data(nurse, request):
+    field_reviews = nurse.review_feedback or {}
     return {
         "id": nurse.pk, "nanm_id": nurse.nanm_id, "full_name": nurse.full_name,
         "email": nurse.email, "phone": nurse.phone, "nin_last4": nurse.nin_last4,
@@ -503,13 +799,96 @@ def _nurse_admin_data(nurse, request):
         "specialty": nurse.specialty, "cadre": nurse.cadre,
         "employer_id": nurse.employer_id, "employer": nurse.employer.name,
         "ward": nurse.ward, "record_status": nurse.record_status,
+        "general_comment": nurse.general_comment,
+        "status_reason": nurse.general_comment,
+        "field_reviews": [
+            {"field_name": field_name, **review}
+            for field_name, review in field_reviews.items()
+        ],
+        "flagged_fields": [
+            {"field_name": field_name, "comment": review.get("comment", "")}
+            for field_name, review in field_reviews.items()
+            if review.get("status") == "needs_correction"
+        ],
+        "employment_confirmed": nurse.employer_confirmed_at is not None,
+        "employment_status": (
+            "Confirmed"
+            if nurse.employer_confirmed_at
+            else "Rejected"
+            if nurse.employer_rejected_at
+            else "Pending"
+        ),
+        "employer_rejection_reason": nurse.employer_rejection_reason,
         "created_at": nurse.created_at, "updated_at": nurse.updated_at,
         "documents": [{
             "id": doc.pk, "document_type": doc.document_type, "decision": doc.decision,
-            "uploaded_at": doc.uploaded_at,
+            "uploaded_at": doc.uploaded_at, "read_at": doc.read_at,
             "content_path": reverse("admin_document_content", args=[doc.pk]) if doc.file else "",
         } for doc in nurse.documents.all()],
     }
+
+
+def _paginated_response(request, queryset, page_size=50, default_page=False):
+    page_number = request.query_params.get("page")
+    if page_number is None:
+        if not default_page:
+            return None
+        page_number = "1"
+    try:
+        page_number = int(page_number)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError({"page": "Enter a positive page number."}) from exc
+    if page_number < 1:
+        raise ValidationError({"page": "Enter a positive page number."})
+
+    paginator = Paginator(queryset, page_size)
+    try:
+        page = paginator.page(page_number)
+    except EmptyPage as exc:
+        raise ValidationError({"page": "This page does not exist."}) from exc
+    return {
+        "count": paginator.count,
+        "next": page.next_page_number() if page.has_next() else None,
+        "previous": page.previous_page_number() if page.has_previous() else None,
+        "results": page.object_list,
+    }
+
+
+def _admin_nurse_queryset(request):
+    rows = Nurse.objects.select_related("employer", "user").prefetch_related("documents")
+    search = (request.query_params.get("search") or "").strip()
+    status_filter = (request.query_params.get("status") or "").strip()
+    employer_id = (request.query_params.get("employer") or "").strip()
+    if search:
+        rows = rows.filter(
+            Q(full_name__icontains=search)
+            | Q(email__icontains=search)
+            | Q(phone__icontains=search)
+            | Q(nanm_id__icontains=search)
+            | Q(licence_number__icontains=search)
+            | Q(employer__name__icontains=search)
+        )
+    if status_filter:
+        rows = rows.filter(record_status=status_filter)
+    if employer_id:
+        if not employer_id.isdigit():
+            raise ValidationError({"employer": "Choose a valid employer."})
+        rows = rows.filter(employer_id=int(employer_id))
+    return rows
+
+
+def _log_admin_event(actor, event, detail="", target=None):
+    from auditlog import get_logentry_model
+
+    LogEntry = get_logentry_model()
+    LogEntry.objects.log_create(
+        target or actor,
+        action=LogEntry.Action.ACCESS,
+        actor=actor,
+        changes={},
+        additional_data={"event": event, "detail": detail},
+        force_log=True,
+    )
 
 
 @api_view(["GET", "POST", "PATCH", "DELETE"])
@@ -568,24 +947,35 @@ def admin_nurses(request, pk=None):
             LicenceDocument.objects.create(nurse=nurse, file=scan, document_type=LicenceDocument.DocumentType.INITIAL)
         return Response(_nurse_admin_data(nurse, request), status=status.HTTP_201_CREATED)
     if request.method == "GET":
-        rows = Nurse.objects.select_related("employer", "user").prefetch_related("documents")
-        search = (request.query_params.get("search") or "").strip()
-        status_filter = (request.query_params.get("status") or "").strip()
-        employer_id = (request.query_params.get("employer") or "").strip()
-        if search:
-            from django.db.models import Q
-            rows = rows.filter(Q(full_name__icontains=search) | Q(email__icontains=search) |
-                               Q(phone__icontains=search) | Q(nanm_id__icontains=search) |
-                               Q(licence_number__icontains=search) | Q(employer__name__icontains=search))
-        if status_filter:
-            rows = rows.filter(record_status=status_filter)
-        if employer_id.isdigit():
-            rows = rows.filter(employer_id=int(employer_id))
+        rows = _admin_nurse_queryset(request)
         if pk:
             nurse = rows.filter(pk=pk).first()
             if not nurse:
                 raise NotFound("Nurse record not found.")
             return Response(_nurse_admin_data(nurse, request))
+        ordering = (request.query_params.get("ordering") or "-created_at").strip()
+        allowed_ordering = {
+            "full_name",
+            "-full_name",
+            "created_at",
+            "-created_at",
+            "record_status",
+            "-record_status",
+            "licence_expiry",
+            "-licence_expiry",
+            "employer__name",
+            "-employer__name",
+        }
+        if ordering not in allowed_ordering:
+            raise ValidationError({"ordering": "Choose a supported sort order."})
+        rows = rows.order_by(ordering, "pk")
+        page_data = _paginated_response(request, rows)
+        if page_data is not None:
+            page_data["results"] = [
+                _nurse_admin_data(nurse, request)
+                for nurse in page_data["results"]
+            ]
+            return Response(page_data)
         return Response([_nurse_admin_data(nurse, request) for nurse in rows])
 
     nurse = Nurse.objects.select_related("employer", "user").filter(pk=pk).first() if pk else None
@@ -699,17 +1089,301 @@ def admin_nurses(request, pk=None):
         return Response(_nurse_admin_data(nurse, request))
 
     action = request.data.get("action")
+    if action == "request_corrections":
+        reviews = request.data.get("field_reviews")
+        general_comment = (request.data.get("general_comment") or "").strip()
+        if not isinstance(reviews, dict):
+            raise ValidationError({"field_reviews": "Provide field review details."})
+        allowed_review_fields = {
+            "full_name",
+            "phone",
+            "nin",
+            "licence_number",
+            "licence_expiry",
+            "cadre",
+            "specialty",
+            "employer",
+            "ward",
+            "licence_scan",
+            "selfie",
+        }
+        normalized_reviews = {}
+        for field_name, review in reviews.items():
+            if field_name not in allowed_review_fields or not isinstance(review, dict):
+                raise ValidationError(
+                    {"field_reviews": "One or more reviewed fields are invalid."}
+                )
+            review_status = review.get("status")
+            if review_status not in {"correct", "needs_correction"}:
+                raise ValidationError(
+                    {"field_reviews": "Choose a valid review result for each field."}
+                )
+            comment = (review.get("comment") or "").strip()
+            if len(comment) > 1000:
+                raise ValidationError(
+                    {"field_reviews": "Field notes must be 1,000 characters or fewer."}
+                )
+            normalized_reviews[field_name] = {
+                "status": review_status,
+                "comment": comment,
+            }
+        if not general_comment and not any(
+            item["status"] == "needs_correction"
+            for item in normalized_reviews.values()
+        ):
+            raise ValidationError(
+                {"field_reviews": "Mark a field for correction or provide a general note."}
+            )
+        if len(general_comment) > 2000:
+            raise ValidationError(
+                {"general_comment": "Use 2,000 characters or fewer."}
+            )
+        reason = general_comment or "Reviewer requested corrections."
+        try:
+            nurse = transition_nurse(
+                request.user,
+                nurse,
+                Nurse.RecordStatus.CORRECTIONS_REQUESTED,
+                reason,
+                event=action,
+            )
+        except DjangoValidationError as exc:
+            raise ValidationError(
+                getattr(exc, "message_dict", None) or exc.messages
+            ) from exc
+        nurse.review_feedback = normalized_reviews
+        nurse.general_comment = general_comment
+        nurse.save(update_fields=["review_feedback", "general_comment", "updated_at"])
+        return Response(_nurse_admin_data(nurse, request))
+
     target_status = {"approve": Nurse.RecordStatus.APPROVED, "reject": Nurse.RecordStatus.REJECTED,
                      "flag": Nurse.RecordStatus.FLAGGED, "suspend": Nurse.RecordStatus.SUSPENDED,
                      "revoke": Nurse.RecordStatus.REVOKED, "reinstate": Nurse.RecordStatus.APPROVED,
                      "reopen": Nurse.RecordStatus.PENDING}.get(action)
     if not target_status:
         raise ValidationError({"action": "Choose a valid review action."})
+    reason = (
+        request.data.get("reason")
+        or request.data.get("general_comment")
+        or ""
+    ).strip()
     try:
-        nurse = transition_nurse(request.user, nurse, target_status, request.data.get("reason", ""))
+        nurse = transition_nurse(
+            request.user,
+            nurse,
+            target_status,
+            reason,
+            event=action,
+        )
     except DjangoValidationError as exc:
         raise ValidationError(getattr(exc, "message_dict", None) or exc.messages) from exc
     return Response(_nurse_admin_data(nurse, request))
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def export_admin_nurses(request):
+    _require_super_admin(request.user)
+    rows = _admin_nurse_queryset(request).order_by("-created_at", "pk")
+    record_count = rows.count()
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = 'attachment; filename="plateau-nurse-registry.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "Full Name",
+            "NANNM ID",
+            "Email",
+            "Phone",
+            "Employer",
+            "Ward",
+            "Licence Number",
+            "Licence Expiry",
+            "Record Status",
+            "Licence Status",
+        ]
+    )
+    for nurse in rows.iterator(chunk_size=2000):
+        values = [
+            nurse.full_name,
+            nurse.nanm_id or "",
+            nurse.email,
+            nurse.phone,
+            nurse.employer.name,
+            nurse.ward,
+            nurse.licence_number,
+            nurse.licence_expiry.isoformat() if nurse.licence_expiry else "",
+            nurse.record_status,
+            nurse.public_licence_status,
+        ]
+        writer.writerow([_csv_safe_value(value) for value in values])
+    _log_admin_event(
+        request.user,
+        "export_csv",
+        f"Exported {record_count} nurse records.",
+    )
+    return response
+
+
+def _csv_safe_value(value):
+    value = "" if value is None else str(value)
+    if value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return f"'{value}"
+    return value
+
+
+@api_view(["GET", "POST", "PATCH"])
+@permission_classes([IsAuthenticated])
+def admin_employers(request, pk=None):
+    _require_super_admin(request.user)
+    if request.method == "GET":
+        rows = Employer.objects.annotate(nurses_count=Count("nurses")).order_by(
+            "name", "pk"
+        )
+        search = (request.query_params.get("search") or "").strip()
+        if search:
+            rows = rows.filter(
+                Q(name__icontains=search)
+                | Q(lga__icontains=search)
+                | Q(type__icontains=search)
+            )
+        if pk:
+            employer = rows.filter(pk=pk).first()
+            if not employer:
+                raise NotFound("Employer not found.")
+            return Response(AdminEmployerSerializer(employer).data)
+        return Response(AdminEmployerSerializer(rows, many=True).data)
+
+    if request.method == "POST":
+        serializer = AdminEmployerSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        employer = serializer.save()
+        employer = Employer.objects.annotate(nurses_count=Count("nurses")).get(
+            pk=employer.pk
+        )
+        return Response(
+            AdminEmployerSerializer(employer).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    employer = Employer.objects.filter(pk=pk).first()
+    if not employer:
+        raise NotFound("Employer not found.")
+    serializer = AdminEmployerSerializer(
+        employer,
+        data=request.data,
+        partial=True,
+    )
+    serializer.is_valid(raise_exception=True)
+    employer = serializer.save()
+    employer = Employer.objects.annotate(nurses_count=Count("nurses")).get(
+        pk=employer.pk
+    )
+    return Response(AdminEmployerSerializer(employer).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def admin_audit_logs(request):
+    _require_super_admin(request.user)
+    from auditlog import get_logentry_model
+
+    LogEntry = get_logentry_model()
+    entries = (
+        LogEntry.objects.select_related("actor", "content_type")
+        .prefetch_related("actor__groups")
+        .order_by("-timestamp", "-pk")
+    )
+
+    actor = (request.query_params.get("actor") or "").strip()
+    if actor:
+        entries = entries.filter(
+            Q(actor_email__icontains=actor) | Q(actor__email__icontains=actor)
+        )
+
+    action = (request.query_params.get("action") or "").strip()
+    if action == "delete":
+        entries = entries.filter(action=LogEntry.Action.DELETE)
+    elif action:
+        entries = entries.filter(additional_data__event=action)
+
+    search = (request.query_params.get("search") or "").strip()
+    if search:
+        entries = entries.filter(
+            Q(object_repr__icontains=search)
+            | Q(changes_text__icontains=search)
+            | Q(actor_email__icontains=search)
+            | Q(additional_data__reason__icontains=search)
+            | Q(additional_data__detail__icontains=search)
+        )
+
+    page_data = _paginated_response(
+        request,
+        entries,
+        page_size=50,
+        default_page=True,
+    )
+
+    action_labels = {
+        "approved": "approve",
+        "rejected": "reject",
+        "corrections_requested": "request_corrections",
+        "suspended": "suspend",
+        "revoked": "revoke",
+        "flagged": "flag",
+        "pending": "reopen",
+    }
+    results = []
+    for entry in page_data["results"]:
+        metadata = entry.additional_data or {}
+        event = metadata.get("event")
+        if event:
+            event = action_labels.get(event, event)
+        elif entry.action == LogEntry.Action.CREATE:
+            event = "create"
+        elif entry.action == LogEntry.Action.UPDATE:
+            event = "update"
+        elif entry.action == LogEntry.Action.DELETE:
+            event = "delete"
+        else:
+            event = "access"
+        actor_user = entry.actor
+        actor_groups = (
+            set(actor_user.groups.values_list("name", flat=True))
+            if actor_user
+            else set()
+        )
+        actor_role = (
+            "super_admin"
+            if actor_user
+            and (actor_user.is_superuser or SUPER_ADMIN in actor_groups)
+            else "supervisor"
+            if SUPERVISOR in actor_groups
+            else "hr"
+            if HR in actor_groups
+            else "staff"
+            if actor_user
+            else "system"
+        )
+        results.append(
+            {
+                "id": entry.pk,
+                "created_at": entry.timestamp,
+                "actor_email": entry.actor_email
+                or (actor_user.email if actor_user else ""),
+                "actor": entry.actor_email
+                or (actor_user.get_full_name() if actor_user else "System"),
+                "actor_role": actor_role,
+                "action": event,
+                "target_label": entry.object_repr,
+                "target_id": entry.object_pk,
+                "detail": metadata.get("reason")
+                or metadata.get("detail")
+                or entry.changes_text,
+            }
+        )
+    page_data["results"] = results
+    return Response(page_data)
 
 
 @api_view(["GET", "POST", "PATCH", "DELETE"])
@@ -752,6 +1426,12 @@ def admin_hr_users(request, pk=None):
             )
             user.groups.add(hr_group)
             employer.hr_users.add(user)
+        _log_admin_event(
+            request.user,
+            "staff_account_change",
+            f"Created HR account {user.email}.",
+            target=user,
+        )
         return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
                          "last_name": user.last_name, "is_active": user.is_active,
                          "employers": list(user.employers.values("id", "name", "type", "lga", "contact_email", "approved"))},
@@ -760,6 +1440,12 @@ def admin_hr_users(request, pk=None):
     if not user:
         raise NotFound("Hospital HR account not found.")
     if request.method == "DELETE":
+        _log_admin_event(
+            request.user,
+            "staff_account_change",
+            f"Removed HR access for {user.email}.",
+            target=user,
+        )
         with transaction.atomic():
             user.employers.remove(*user.employers.all())
             user.groups.remove(hr_group)
@@ -782,6 +1468,12 @@ def admin_hr_users(request, pk=None):
             raise ValidationError({"password": "Use a temporary password with at least 12 characters."})
         user.set_password(request.data["password"])
     user.save()
+    _log_admin_event(
+        request.user,
+        "staff_account_change",
+        f"Updated HR account {user.email}.",
+        target=user,
+    )
     employer_data = request.data.get("employer")
     if employer_data:
         employer = user.employers.first()
@@ -811,6 +1503,12 @@ def admin_supervisors(request, pk=None):
         if not user:
             raise NotFound("Supervisor account not found.")
         if request.method == "DELETE":
+            _log_admin_event(
+                request.user,
+                "staff_account_change",
+                f"Removed supervisor access for {user.email}.",
+                target=user,
+            )
             user.groups.remove(group)
             if not user.groups.exists() and not user.is_superuser:
                 user.delete()
@@ -829,6 +1527,12 @@ def admin_supervisors(request, pk=None):
                 raise ValidationError({"password": "Use a temporary password with at least 12 characters."})
             user.set_password(request.data["password"])
         user.save()
+        _log_admin_event(
+            request.user,
+            "staff_account_change",
+            f"Updated supervisor account {user.email}.",
+            target=user,
+        )
         return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
                          "last_name": user.last_name, "is_active": user.is_active})
     email = (request.data.get("email") or "").strip().lower()
@@ -843,5 +1547,11 @@ def admin_supervisors(request, pk=None):
                                     first_name=(request.data.get("first_name") or "").strip(),
                                     last_name=(request.data.get("last_name") or "").strip(), is_staff=True)
     user.groups.add(group)
+    _log_admin_event(
+        request.user,
+        "staff_account_change",
+        f"Created supervisor account {user.email}.",
+        target=user,
+    )
     return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
                      "last_name": user.last_name, "is_active": user.is_active}, status=status.HTTP_201_CREATED)

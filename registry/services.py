@@ -22,7 +22,8 @@ def reveal_nin(actor, nurse):
 
 
 ALLOWED_TRANSITIONS = {
-    "pending": {"approved", "rejected", "flagged"},
+    "pending": {"approved", "rejected", "flagged", "corrections_requested"},
+    "corrections_requested": {"pending"},
     "approved": {"suspended", "revoked"},
     "suspended": {"approved", "revoked"},
     "flagged": {"approved", "rejected", "revoked"},
@@ -31,7 +32,7 @@ ALLOWED_TRANSITIONS = {
 }
 
 
-def transition_nurse(actor, nurse, new_status, reason=""):
+def transition_nurse(actor, nurse, new_status, reason="", event=None):
     """Perform a status transition on a nurse record.
 
     - `actor` must have supervisor-or-above permission.
@@ -76,7 +77,23 @@ def transition_nurse(actor, nurse, new_status, reason=""):
             )
 
         nurse.record_status = new_status
-        nurse.save(update_fields=["record_status", "nanm_id", "updated_at"])
+        if new_status in {
+            Nurse.RecordStatus.REJECTED,
+            Nurse.RecordStatus.CORRECTIONS_REQUESTED,
+        }:
+            nurse.general_comment = reason
+        elif new_status in {Nurse.RecordStatus.APPROVED, Nurse.RecordStatus.PENDING}:
+            nurse.general_comment = ""
+            nurse.review_feedback = {}
+        nurse.save(
+            update_fields=[
+                "record_status",
+                "nanm_id",
+                "general_comment",
+                "review_feedback",
+                "updated_at",
+            ]
+        )
 
         # Write audit entry
         from auditlog import get_logentry_model
@@ -87,7 +104,7 @@ def transition_nurse(actor, nurse, new_status, reason=""):
             action=LogEntry.Action.UPDATE,
             actor=actor,
             changes={"record_status": [old_status, new_status]},
-            additional_data={"reason": reason},
+            additional_data={"event": event or new_status, "reason": reason},
             force_log=True,
         )
 
@@ -111,12 +128,13 @@ def _send_rejection_email(nurse, reason):
     """Send the rejection e‑mail; any exception is caught so the transition
     is not rolled back."""
     from django.core.mail import send_mail
-    from django.template.loader import render_to_string
 
     subject = "Your nurse registration has been rejected"
-    message = render_to_string(
-        "email/registration_rejected.txt",
-        {"nurse": nurse, "reason": reason},
+    message = (
+        f"Hello {nurse.full_name},\n\n"
+        "Your nurse registration has been rejected.\n\n"
+        f"Reason: {reason}\n\n"
+        "Contact the Plateau State NANNM office if you believe this is a mistake.\n"
     )
     try:
         send_mail(
@@ -182,7 +200,78 @@ def confirm_employment(actor, nurse_pk):
 
         nurse.employer_confirmed_at = timezone.now()
         nurse.employer_confirmed_by = actor
-        nurse.save(update_fields=["employer_confirmed_at", "employer_confirmed_by", "updated_at"])
+        nurse.employer_rejected_at = None
+        nurse.employer_rejected_by = None
+        nurse.employer_rejection_reason = ""
+        nurse.save(
+            update_fields=[
+                "employer_confirmed_at",
+                "employer_confirmed_by",
+                "employer_rejected_at",
+                "employer_rejected_by",
+                "employer_rejection_reason",
+                "updated_at",
+            ]
+        )
+
+        from auditlog import get_logentry_model
+
+        LogEntry = get_logentry_model()
+        LogEntry.objects.log_create(
+            nurse,
+            action=LogEntry.Action.UPDATE,
+            actor=actor,
+            changes={"employment": ["Pending", "Confirmed"]},
+            additional_data={"event": "confirm_employment"},
+            force_log=True,
+        )
+
+    return nurse
+
+
+def reject_employment(actor, nurse_pk, reason):
+    """Record an employer-scoped rejection without changing licence status."""
+    from .models import Nurse
+
+    if not is_hr(actor):
+        raise PermissionDenied("Only HR users can reject employment claims.")
+
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValidationError("A reason is required to reject an employment claim.")
+
+    with transaction.atomic():
+        nurse = Nurse.objects.select_for_update().select_related("employer").get(
+            pk=nurse_pk
+        )
+        if not nurse.employer_id or not nurse.employer.hr_users.filter(pk=actor.pk).exists():
+            raise PermissionDenied("You may only reject nurses from your employer.")
+        if nurse.employer_confirmed_at:
+            raise ValidationError("Confirmed employment cannot be rejected.")
+
+        nurse.employer_rejected_at = timezone.now()
+        nurse.employer_rejected_by = actor
+        nurse.employer_rejection_reason = reason
+        nurse.save(
+            update_fields=[
+                "employer_rejected_at",
+                "employer_rejected_by",
+                "employer_rejection_reason",
+                "updated_at",
+            ]
+        )
+
+        from auditlog import get_logentry_model
+
+        LogEntry = get_logentry_model()
+        LogEntry.objects.log_create(
+            nurse,
+            action=LogEntry.Action.UPDATE,
+            actor=actor,
+            changes={"employment": ["Pending", "Rejected"]},
+            additional_data={"event": "reject_employment", "reason": reason},
+            force_log=True,
+        )
 
     return nurse
 

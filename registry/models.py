@@ -34,6 +34,7 @@ class Employer(models.Model):
 class Nurse(models.Model):
     class RecordStatus(models.TextChoices):
         PENDING = "pending", "Pending"
+        CORRECTIONS_REQUESTED = "corrections_requested", "Corrections requested"
         APPROVED = "approved", "Approved"
         REJECTED = "rejected", "Rejected"
         FLAGGED = "flagged", "Flagged"
@@ -55,10 +56,12 @@ class Nurse(models.Model):
     employer = models.ForeignKey(Employer, on_delete=models.PROTECT, related_name="nurses")
     ward = models.CharField(max_length=120, blank=True)
     record_status = models.CharField(
-        max_length=16,
+        max_length=24,
         choices=RecordStatus.choices,
         default=RecordStatus.PENDING,
     )
+    review_feedback = models.JSONField(default=dict, blank=True)
+    general_comment = models.TextField(blank=True)
     consent_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -82,6 +85,15 @@ class Nurse(models.Model):
         null=True,
         blank=True,
     )
+    employer_rejected_at = models.DateTimeField(null=True, blank=True)
+    employer_rejected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="rejected_employment_claims",
+        null=True,
+        blank=True,
+    )
+    employer_rejection_reason = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -96,6 +108,7 @@ class Nurse(models.Model):
                 condition=models.Q(
                     record_status__in=[
                         "pending",
+                        "corrections_requested",
                         "approved",
                         "rejected",
                         "flagged",
@@ -162,7 +175,10 @@ class Nurse(models.Model):
         from django.utils import timezone
 
         today = timezone.localdate()
-        if self.record_status == self.RecordStatus.PENDING:
+        if self.record_status in {
+            self.RecordStatus.PENDING,
+            self.RecordStatus.CORRECTIONS_REQUESTED,
+        }:
             return "grey"
         if self.record_status == self.RecordStatus.REJECTED:
             return "grey"
@@ -184,7 +200,7 @@ class Nurse(models.Model):
         from django.utils import timezone
 
         today = timezone.localdate()
-        if self.record_status == "pending":
+        if self.record_status in {"pending", "corrections_requested"}:
             return "grey"
         if self.record_status == "rejected":
             return "grey"
@@ -207,7 +223,7 @@ class Nurse(models.Model):
         today = timezone.localdate()
         if self.record_status in {"flagged", "suspended", "revoked"}:
             return self.get_record_status_display()
-        if self.record_status == "pending":
+        if self.record_status in {"pending", "corrections_requested"}:
             return "Pending"
         if self.record_status == "rejected":
             return "Rejected"
@@ -251,6 +267,7 @@ class LicenceDocument(models.Model):
     )
     reason = models.TextField(blank=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    read_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-uploaded_at"]
@@ -304,6 +321,7 @@ class Notification(models.Model):
         default=Status.PENDING,
     )
     error = models.TextField(blank=True)
+    read_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-id"]
