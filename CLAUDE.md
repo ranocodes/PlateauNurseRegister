@@ -20,7 +20,7 @@ The PRD is the source of truth: `.agents/PRDs/PRD.md`. Work items are `PNR-01` t
 | Django REST Framework | `/api/v1/` API used by the React frontend |
 | DRF TokenAuthentication | Frontend API auth; Django admin also uses sessions |
 | React + Vite | Separate responsive portal frontend |
-| SQLite / PostgreSQL | SQLite for the laptop demo; PostgreSQL via `DATABASE_URL` when hosted |
+| SQLite / PostgreSQL | SQLite locally; PostgreSQL via `DATABASE_URL` when hosted |
 | Supabase Storage | Optional private media storage configured through backend environment variables |
 | django-auditlog | Audit trail; no custom audit table |
 | django-ratelimit | Public verification throttling |
@@ -28,7 +28,7 @@ The PRD is the source of truth: `.agents/PRDs/PRD.md`. Work items are `PNR-01` t
 | cryptography (Fernet) | NIN encryption at rest |
 | django-environ | Environment configuration |
 | Django SMTP email backend | Expiry reminders through any SMTP provider |
-| Redis | Optional shared cache via `CACHE_URL`; local development uses in-memory cache |
+| Redis | Optional shared cache via `CACHE_URL`; local runs use in-memory cache |
 
 **Not used:** Docker, Celery, S3/`django-storages`, WeasyPrint/xhtml2pdf, Sentry, JWT packages.
 
@@ -48,9 +48,6 @@ python manage.py runserver
 
 # Tests
 python manage.py test
-
-# Demo data
-python manage.py seed_demo
 
 # Expiry reminders
 python manage.py send_expiry_reminders
@@ -76,7 +73,7 @@ registry/                # Core domain app
   views.py               # Frontend redirects and protected media/document views
   services.py            # Approve, reject, flag, suspend, revoke, renew, status
   urls.py
-  management/commands/   # seed_demo, send_expiry_reminders
+  management/commands/   # setup_groups, send_expiry_reminders
   tests.py
 api/                     # DRF serializers, views, URLs, middleware, tests
 templates/               # Django admin review confirmation
@@ -123,8 +120,8 @@ README.md
 - Serve media only through permission-checked Django views. No public media URLs, no path traversal.
 - Validate upload content type, extension, size, and image/PDF parsing server-side.
 - Rate-limit public verification; keep the honeypot; no public list or search-by-name endpoint.
-- Use `DEBUG=False` outside local demo. Secrets live in `.env`, never in the repo.
-- Demo data must be fake. No real nurse PII.
+- Use `DEBUG=False` outside local runs. Secrets live in `.env`, never in the repo.
+- Never create shared/default passwords or seed placeholder personal records.
 
 ### Frontend
 - The separate React/Vite app owns user-facing screens; avoid adding duplicate server-rendered portal pages.
@@ -169,7 +166,7 @@ Also confirm:
 - No secrets, real NINs, or real nurse data are staged.
 - `db.sqlite3` and `media/` are not committed.
 - Privileged actions still write audit entries.
-- The demo path still works end to end.
+- The main portal flows still work end to end.
 
 ---
 
@@ -203,7 +200,7 @@ Also confirm:
 
 ## Notes
 
-- Four working days. Cut from the bottom of Day 3 if time slips. Never cut registration, approval, or public verification.
-- Prefer the simplest thing that demos reliably. No infrastructure the laptop demo does not need.
+- Keep account creation and review flows simple, auditable, and production-safe.
+- Use only the infrastructure configured for the current environment.
 - Keep `media/`, local databases, secrets, and generated build output out of source control.
 - Do not commit unless explicitly asked.
