@@ -26,7 +26,7 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from registry.forms import HRRegistrationForm, NurseRegistrationForm
-from registry.models import Employer, HRRegistrationRequest, LicenceDocument, Nurse
+from registry.models import Employer, EmployerRequest, HRRegistrationRequest, LicenceDocument, Nurse
 from registry.permissions import (
     HR,
     SUPER_ADMIN,
@@ -36,9 +36,12 @@ from registry.permissions import (
     is_super_admin,
     nurses_for_user,
 )
+from registry.services import approve_hr_registration, create_staff_account, merge_employers, reject_hr_registration, request_employer
+from registry.services import review_employer_request as review_employer_request_service
 from registry.services import confirm_employment as confirm_employment_service
 from registry.services import reject_employment as reject_employment_service
 from registry.services import transition_nurse
+from registry.views import public_verify_rate
 from .serializers import (
     AdminEmployerSerializer,
     NurseProfileSerializer,
@@ -50,6 +53,7 @@ from .serializers import (
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
+@ratelimit(key="ip", rate=public_verify_rate, method=["GET", "POST"], block=True)
 def verify_nurse(request, nanm_id):
     try:
         nurse = Nurse.objects.select_related("employer").get(nanm_id=nanm_id)
@@ -116,9 +120,10 @@ def card_detail(request, token):
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
+@ratelimit(key="ip", rate=public_verify_rate, method=["GET", "POST"], block=True)
 def verify_nurse_photo(request, nanm_id):
     nurse = Nurse.objects.filter(nanm_id=nanm_id).first()
-    if not nurse or not nurse.photo:
+    if not nurse or not nurse.photo or nurse.public_state == "not_public":
         raise NotFound("Registry photo not found.")
     try:
         photo = nurse.photo.open("rb")
@@ -300,6 +305,8 @@ def register_nurse(request):
         nurse = form.save(commit=False)
         nurse.user = user
         nurse.save()
+        if form.pending_employer_name:
+            request_employer(nurse, form.pending_employer_name, Employer.Type.HOSPITAL)
         LicenceDocument.objects.create(
             nurse=nurse,
             file=form.cleaned_data["licence_scan"],
@@ -427,6 +434,7 @@ def resubmit_nurse(request):
             }
         )
 
+    pending_employer_name = ""
     if "employer" in changes or "custom_employer_name" in changes:
         custom_name = (changes.get("custom_employer_name") or "").strip()
         employer_id = (changes.get("employer") or "").strip()
@@ -435,11 +443,8 @@ def resubmit_nurse(request):
                 {"employer": "Choose an employer or enter its name."}
             )
         if custom_name:
-            employer, _ = Employer.objects.get_or_create(
-                name=custom_name,
-                defaults={"type": Employer.Type.HOSPITAL, "lga": ""},
-            )
-            nurse.employer = employer
+            nurse.employer = None
+            pending_employer_name = custom_name
         elif employer_id:
             nurse.employer = Employer.objects.get(pk=employer_id, approved=True)
 
@@ -484,6 +489,8 @@ def resubmit_nurse(request):
                 "updated_at",
             ]
         )
+        if pending_employer_name:
+            request_employer(nurse, pending_employer_name, Employer.Type.HOSPITAL)
 
     return Response(NurseProfileSerializer(nurse, context={"request": request}).data)
 
@@ -741,8 +748,18 @@ def employer_options(request):
 def hr_review_queue(request):
     if not is_staff_reviewer(request.user):
         raise PermissionDenied
-    rows = HRRegistrationRequest.objects.filter(status=HRRegistrationRequest.Status.PENDING).values(
-        "id", "email", "hospital_name", "employer_type", "lga", "contact_email", "created_at"
+    rows = HRRegistrationRequest.objects.filter(
+        status=HRRegistrationRequest.Status.PENDING
+    ).values(
+        "id",
+        "email",
+        "hospital_name",
+        "normalized_name",
+        "employer_type",
+        "lga",
+        "contact_email",
+        "employer_id",
+        "created_at",
     )
     return Response(list(rows))
 
@@ -752,43 +769,126 @@ def hr_review_queue(request):
 def review_hr_registration(request, pk):
     if not is_staff_reviewer(request.user):
         raise PermissionDenied
-    application = HRRegistrationRequest.objects.filter(pk=pk, status=HRRegistrationRequest.Status.PENDING).first()
+    application = HRRegistrationRequest.objects.filter(pk=pk).first()
     if not application:
-        raise NotFound("Pending registration not found.")
+        raise NotFound("Registration not found.")
     action = request.data.get("action")
     if action not in {"approve", "reject"}:
         raise ValidationError({"action": "Choose approve or reject."})
-    if action == "approve":
-        with transaction.atomic():
-            employer, _ = Employer.objects.get_or_create(
-                name=application.hospital_name,
-                defaults={"type": application.employer_type, "lga": application.lga,
-                          "contact_email": application.contact_email, "approved": True},
+    try:
+        if action == "approve":
+            employer_pk = request.data.get("employer_id")
+            application = approve_hr_registration(
+                request.user,
+                application.pk,
+                employer_pk=employer_pk or None,
+                lga=request.data.get("lga") or "",
+                employer_type=request.data.get("employer_type") or "",
+                notes=request.data.get("notes") or "",
             )
-            username = application.email.split("@", 1)[0]
-            user = User.objects.filter(email__iexact=application.email).first()
-            if user is None:
-                if User.objects.filter(username__iexact=username).exists():
-                    username = application.email
-                if User.objects.filter(username__iexact=username).exists():
-                    raise ValidationError({"email": "Could not allocate a unique username for this account."})
-                user = User.objects.create_user(username=username, email=application.email)
-            user.email = application.email
-            user.password = application.password
-            user.is_staff = True
-            user.save()
-            from django.contrib.auth.models import Group
-            group, _ = Group.objects.get_or_create(name=HR)
-            user.groups.add(group)
-            employer.hr_users.add(user)
-            application.status = HRRegistrationRequest.Status.APPROVED
-    else:
-        application.status = HRRegistrationRequest.Status.REJECTED
-        application.reason = (request.data.get("reason") or "No reason provided").strip()
-    application.reviewed_by = request.user
-    application.reviewed_at = timezone.now()
-    application.save(update_fields=["status", "reason", "reviewed_by", "reviewed_at", "updated_at"])
+        else:
+            reason = (request.data.get("reason") or "").strip()
+            if not reason:
+                raise ValidationError({"reason": "A reason is required."})
+            application = reject_hr_registration(
+                request.user,
+                application.pk,
+                reason,
+                notes=request.data.get("notes") or "",
+            )
+    except DjangoValidationError as exc:
+        raise ValidationError(exc.messages) from exc
     return Response({"id": application.pk, "status": application.status})
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def employer_requests(request):
+    if not is_staff_reviewer(request.user):
+        raise PermissionDenied
+    status_filter = request.query_params.get("status") or "pending"
+    rows = EmployerRequest.objects.filter(status=status_filter).select_related(
+        "nurse", "employer"
+    )
+    return Response(
+        [
+            {
+                "id": row.pk,
+                "nurse_id": row.nurse_id,
+                "nurse_name": row.nurse.full_name if row.nurse else "",
+                "requested_name": row.requested_name,
+                "normalized_name": row.normalized_name,
+                "type": row.type,
+                "lga": row.lga,
+                "contact_email": row.contact_email,
+                "status": row.status,
+                "reason": row.reason,
+                "employer_id": row.employer_id,
+                "created_at": row.created_at,
+            }
+            for row in rows
+        ]
+    )
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def review_employer_request_view(request, pk):
+    action = request.data.get("action")
+    if action not in {"approve", "reject"}:
+        raise ValidationError({"action": "Choose approve or reject."})
+    try:
+        record = review_employer_request_service(
+            request.user,
+            pk,
+            action == "approve",
+            reason=request.data.get("reason") or "",
+            lga=request.data.get("lga") or "",
+            employer_type=request.data.get("employer_type") or "",
+        )
+    except DjangoValidationError as exc:
+        raise ValidationError(exc.messages) from exc
+    return Response({"id": record.pk, "status": record.status})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def merge_employers_view(request):
+    _require_super_admin(request.user)
+    source_id = request.data.get("source_id")
+    target_id = request.data.get("target_id")
+    if not source_id or not target_id:
+        raise ValidationError({"detail": "source_id and target_id are required."})
+    try:
+        target = merge_employers(request.user, source_id, target_id)
+    except DjangoValidationError as exc:
+        raise ValidationError(exc.messages) from exc
+    return Response({"id": target.pk, "name": target.name, "lga": target.lga})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def create_staff(request):
+    _require_super_admin(request.user)
+    try:
+        user = create_staff_account(
+            request.user,
+            request.data.get("email") or "",
+            request.data.get("role") or "",
+            employer_ids=request.data.get("employer_ids") or [],
+            password=request.data.get("password") or None,
+        )
+    except DjangoValidationError as exc:
+        raise ValidationError(exc.messages) from exc
+    return Response(
+        {
+            "id": user.pk,
+            "email": user.email,
+            "role": request.data.get("role"),
+            "is_active": user.is_active,
+        },
+        status=status.HTTP_201_CREATED,
+    )
 
 
 def _require_super_admin(user):
@@ -1425,33 +1525,39 @@ def admin_hr_users(request, pk=None):
         } for user in users])
     if request.method == "POST":
         email = serializers.EmailField().run_validation(request.data.get("email", ""))
-        password = request.data.get("password") or ""
-        if len(password) < 12:
-            raise ValidationError({"password": "Use a temporary password with at least 12 characters."})
-        if User.objects.filter(email__iexact=email).exists() or User.objects.filter(username__iexact=email).exists():
-            raise ValidationError({"email": "An account already exists for this email."})
         employer_data = request.data.get("employer") or {}
-        if not employer_data.get("name") or not employer_data.get("lga"):
+        if not employer_data.get("id") and (
+            not employer_data.get("name") or not employer_data.get("lga")
+        ):
             raise ValidationError({"employer": "Hospital name and LGA are required."})
-        with transaction.atomic():
-            employer = Employer.objects.create(
-                name=employer_data["name"].strip(), type=employer_data.get("type", Employer.Type.HOSPITAL),
-                lga=employer_data["lga"].strip(), contact_email=employer_data.get("contact_email", ""),
-                approved=employer_data.get("approved", True),
-            )
-            user = User.objects.create_user(
-                username=email, email=email, password=password,
-                first_name=(request.data.get("first_name") or "").strip(),
-                last_name=(request.data.get("last_name") or "").strip(), is_staff=True,
-            )
-            user.groups.add(hr_group)
-            employer.hr_users.add(user)
-        _log_admin_event(
-            request.user,
-            "staff_account_change",
-            f"Created HR account {user.email}.",
-            target=user,
-        )
+        try:
+            with transaction.atomic():
+                if employer_data.get("id"):
+                    employer_ids = [employer_data["id"]]
+                else:
+                    employer = Employer.objects.create(
+                        name=employer_data["name"].strip(),
+                        type=employer_data.get("type", Employer.Type.HOSPITAL),
+                        lga=employer_data["lga"].strip(),
+                        contact_email=employer_data.get("contact_email", ""),
+                        approved=employer_data.get("approved", True),
+                    )
+                    employer_ids = [employer.pk]
+                user = create_staff_account(
+                    request.user,
+                    email,
+                    "hr",
+                    employer_ids=employer_ids,
+                    password=request.data.get("password") or None,
+                )
+                first_name = (request.data.get("first_name") or "").strip()
+                last_name = (request.data.get("last_name") or "").strip()
+                if first_name or last_name:
+                    user.first_name = first_name
+                    user.last_name = last_name
+                    user.save(update_fields=["first_name", "last_name"])
+        except DjangoValidationError as exc:
+            raise ValidationError(exc.messages) from exc
         return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
                          "last_name": user.last_name, "is_active": user.is_active,
                          "employers": list(user.employers.values("id", "name", "type", "lga", "contact_email", "approved"))},

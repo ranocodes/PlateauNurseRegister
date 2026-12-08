@@ -779,7 +779,6 @@ class HRWorkflowTests(RegistryTestBase):
             employer_type=Employer.Type.HOSPITAL,
             lga="Jos North",
             contact_email="admin@approvedhospital.test",
-            password="StrongPass123!",
         )
         self.client.force_login(self.super_admin)
         legacy_response = self.client.get(
@@ -840,3 +839,97 @@ class SmokeTests(RegistryTestBase):
         client.force_login(self.super_admin)
         response = client.get('/django-admin/')
         self.assertEqual(response.status_code, 200)
+
+
+class FeatureWorkflowTests(RegistryTestBase):
+    def test_unlisted_employer_creates_request_without_linking(self):
+        from .models import EmployerRequest
+        from .services import request_employer
+
+        nurse = self.create_nurse()
+        result = request_employer(nurse, "Brand New Clinic", lga="Jos East")
+        nurse.refresh_from_db()
+        self.assertEqual(result["status"], "pending")
+        self.assertIsNone(nurse.employer)
+        request = EmployerRequest.objects.get(nurse=nurse)
+        self.assertEqual(request.normalized_name, "brand new clinic")
+        self.assertEqual(request.status, EmployerRequest.Status.PENDING)
+
+    def test_approved_employer_name_links_directly(self):
+        from .services import request_employer
+
+        nurse = self.create_nurse()
+        result = request_employer(nurse, "  DEMO   hospital ")
+        nurse.refresh_from_db()
+        self.assertEqual(result["status"], "linked")
+        self.assertEqual(nurse.employer, self.employer)
+
+    def test_review_employer_request_approves_and_links(self):
+        from .models import EmployerRequest
+        from .services import request_employer, review_employer_request
+
+        nurse = self.create_nurse()
+        result = request_employer(nurse, "Fresh Health Post", lga="Jos East")
+        record = review_employer_request(self.supervisor, result["request"].pk, True)
+        nurse.refresh_from_db()
+        record.refresh_from_db()
+        self.assertEqual(record.status, EmployerRequest.Status.APPROVED)
+        self.assertTrue(nurse.employer.approved)
+        self.assertEqual(nurse.employer.name, "Fresh Health Post")
+        self.assertTrue(
+            Notification.objects.filter(nurse=nurse, type="employer_request_approved").exists()
+        )
+
+    def test_merge_employers_moves_nurses_and_hr(self):
+        from .services import merge_employers
+
+        source = Employer.objects.create(name="Old Branch", lga="Jos East", approved=True)
+        source.hr_users.add(self.other_hr)
+        nurse = self.create_nurse(employer=source)
+        target = merge_employers(self.super_admin, source.pk, self.employer.pk)
+        nurse.refresh_from_db()
+        self.assertEqual(nurse.employer, target)
+        self.assertTrue(target.hr_users.filter(pk=self.other_hr.pk).exists())
+        self.assertFalse(Employer.objects.filter(pk=source.pk).exists())
+
+    def test_public_state_values(self):
+        today = timezone.localdate()
+        valid = self.create_nurse(
+            nanm_id="PLT-NUR-900001",
+            record_status=Nurse.RecordStatus.APPROVED,
+            licence_expiry=today + timedelta(days=365),
+        )
+        expiring = self.create_nurse(
+            nanm_id="PLT-NUR-900002",
+            record_status=Nurse.RecordStatus.APPROVED,
+            licence_expiry=today + timedelta(days=30),
+        )
+        expired = self.create_nurse(
+            nanm_id="PLT-NUR-900003",
+            record_status=Nurse.RecordStatus.APPROVED,
+            licence_expiry=today - timedelta(days=1),
+        )
+        pending = self.create_nurse(nanm_id="PLT-NUR-900004")
+        self.assertEqual(valid.public_state, "valid")
+        self.assertEqual(expiring.public_state, "expiring")
+        self.assertEqual(expired.public_state, "expired")
+        self.assertEqual(pending.public_state, "not_public")
+
+    def test_registration_with_unlisted_employer_opens_request(self):
+        from .models import EmployerRequest
+
+        client = APIClient()
+        data = self.registration_data(
+            employer="",
+            custom_employer_name="Unlisted Health Centre",
+            password="StrongPass123!",
+        )
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 201, response.data)
+        nurse = Nurse.objects.get(full_name="New Nurse")
+        self.assertIsNone(nurse.employer)
+        self.assertTrue(
+            EmployerRequest.objects.filter(
+                nurse=nurse, requested_name="Unlisted Health Centre"
+            ).exists()
+        )

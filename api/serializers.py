@@ -22,6 +22,7 @@ class PublicNurseSerializer(serializers.ModelSerializer):
     licence_status = serializers.SerializerMethodField()
     photo_url = serializers.SerializerMethodField()
     employer = serializers.SerializerMethodField()
+    public_state = serializers.SerializerMethodField()
 
     class Meta:
         model = Nurse
@@ -30,10 +31,19 @@ class PublicNurseSerializer(serializers.ModelSerializer):
             "full_name",
             "photo_url",
             "licence_status",
+            "public_state",
             "licence_expiry",
             "employer",
-            "record_status",
         )
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        if obj.public_state == "not_public":
+            return {"nanm_id": obj.nanm_id, "public_state": "not_public"}
+        return data
+
+    def get_public_state(self, obj):
+        return obj.public_state
 
     def get_licence_status(self, obj):
         return obj.public_licence_status

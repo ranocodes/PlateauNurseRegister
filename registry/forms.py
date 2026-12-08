@@ -195,17 +195,14 @@ class NurseRegistrationForm(forms.ModelForm):
         nurse.photo = self.cleaned_data["selfie"]
 
         employer = self.cleaned_data.get("employer")
-        custom_employer_name = self.cleaned_data.get("custom_employer_name", "").strip()
+        self.pending_employer_name = self.cleaned_data.get(
+            "custom_employer_name", ""
+        ).strip()
 
-        if custom_employer_name:
-            nurse.employer, _ = Employer.objects.get_or_create(
-                name=custom_employer_name,
-                defaults={"type": Employer.Type.HOSPITAL, "lga": ""},
-            )
-        elif employer:
+        if employer:
             nurse.employer = employer
         else:
-            raise ValueError("The registration form must include an employer.")
+            nurse.employer = None
 
         if commit:
             nurse.save()
@@ -243,11 +240,6 @@ class HRRegistrationForm(forms.Form):
         required=False,
         widget=forms.EmailInput(attrs={"placeholder": "contact@hospital.org"}),
     )
-    password = forms.CharField(
-        label="Password",
-        strip=False,
-        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
-    )
 
     def clean_email(self):
         email = (self.cleaned_data.get("email") or "").strip().lower()
@@ -264,7 +256,6 @@ class HRRegistrationForm(forms.Form):
             employer_type=self.cleaned_data["employer_type"],
             lga=self.cleaned_data["lga"].strip(),
             contact_email=(self.cleaned_data.get("contact_email") or "").strip(),
-            password=self.cleaned_data["password"],
         )
 
 

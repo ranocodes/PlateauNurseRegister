@@ -1,7 +1,14 @@
+import re
+
 from django.conf import settings
-from django.contrib.auth.hashers import identify_hasher, make_password
 from django.core.exceptions import ValidationError
 from django.db import models
+
+
+def normalize_employer_name(name):
+    """Normalize an employer name for uniqueness and duplicate detection."""
+    value = re.sub(r"[^a-z0-9]+", " ", (name or "").lower())
+    return " ".join(value.split())
 
 
 class Employer(models.Model):
@@ -13,6 +20,7 @@ class Employer(models.Model):
         UNEMPLOYED = "unemployed", "Unemployed"
 
     name = models.CharField(max_length=255)
+    normalized_name = models.CharField(max_length=255, blank=True, default="", db_index=True)
     type = models.CharField(max_length=32, choices=Type.choices, default=Type.HOSPITAL)
     lga = models.CharField(max_length=120)
     contact_email = models.EmailField(blank=True)
@@ -26,9 +34,19 @@ class Employer(models.Model):
 
     class Meta:
         ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["lga", "normalized_name"],
+                name="unique_employer_per_lga",
+            )
+        ]
 
     def __str__(self):
         return self.name
+
+    def save(self, *args, **kwargs):
+        self.normalized_name = normalize_employer_name(self.name)
+        super().save(*args, **kwargs)
 
 
 class Nurse(models.Model):
@@ -53,7 +71,13 @@ class Nurse(models.Model):
     licence_expiry = models.DateField()
     specialty = models.CharField(max_length=120, blank=True)
     cadre = models.CharField(max_length=120, blank=True)
-    employer = models.ForeignKey(Employer, on_delete=models.PROTECT, related_name="nurses")
+    employer = models.ForeignKey(
+        Employer,
+        on_delete=models.PROTECT,
+        related_name="nurses",
+        null=True,
+        blank=True,
+    )
     ward = models.CharField(max_length=120, blank=True)
     record_status = models.CharField(
         max_length=24,
@@ -233,6 +257,70 @@ class Nurse(models.Model):
             return "Expiring soon"
         return "Licensed"
 
+    @property
+    def public_state(self):
+        """Public verification bucket: valid / expiring / expired / not_public."""
+        from django.utils import timezone
+
+        if self.record_status != self.RecordStatus.APPROVED:
+            return "not_public"
+        today = timezone.localdate()
+        if self.licence_expiry is None or self.licence_expiry < today:
+            return "expired"
+        if (self.licence_expiry - today).days <= settings.LICENCE_EXPIRY_WARNING_DAYS:
+            return "expiring"
+        return "valid"
+
+
+class EmployerRequest(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        MERGED = "merged", "Merged"
+
+    nurse = models.ForeignKey(
+        Nurse,
+        on_delete=models.SET_NULL,
+        related_name="employer_requests",
+        null=True,
+        blank=True,
+    )
+    requested_name = models.CharField(max_length=255)
+    normalized_name = models.CharField(max_length=255, blank=True, default="", db_index=True)
+    type = models.CharField(max_length=32, choices=Employer.Type.choices, default=Employer.Type.HOSPITAL)
+    lga = models.CharField(max_length=120)
+    contact_email = models.EmailField(blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    reason = models.TextField(blank=True)
+    employer = models.ForeignKey(
+        Employer,
+        on_delete=models.SET_NULL,
+        related_name="employer_requests",
+        null=True,
+        blank=True,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="reviewed_employer_requests",
+        null=True,
+        blank=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.requested_name} ({self.status})"
+
+    def save(self, *args, **kwargs):
+        self.normalized_name = normalize_employer_name(self.requested_name)
+        super().save(*args, **kwargs)
+
 
 class LicenceDocument(models.Model):
     class DocumentType(models.TextChoices):
@@ -305,15 +393,44 @@ class Flag(models.Model):
 class Notification(models.Model):
     class Type(models.TextChoices):
         EXPIRY_REMINDER = "expiry_reminder", "Expiry reminder"
+        ACCOUNT_CREATED = "account_created", "Account created"
+        HR_APPLICATION_RECEIVED = "hr_application_received", "HR application received"
+        HR_APPLICATION_APPROVED = "hr_application_approved", "HR application approved"
+        HR_APPLICATION_REJECTED = "hr_application_rejected", "HR application rejected"
+        EMPLOYER_REQUEST_RECEIVED = "employer_request_received", "Employer request received"
+        EMPLOYER_REQUEST_APPROVED = "employer_request_approved", "Employer request approved"
+        EMPLOYER_REQUEST_REJECTED = "employer_request_rejected", "Employer request rejected"
+        NURSE_APPROVED = "nurse_approved", "Registration approved"
+        NURSE_REJECTED = "nurse_rejected", "Registration rejected"
+        CORRECTIONS_REQUESTED = "corrections_requested", "Corrections requested"
+        NURSE_SUSPENDED = "nurse_suspended", "Registration suspended"
+        NURSE_REVOKED = "nurse_revoked", "Registration revoked"
+        RENEWAL_APPROVED = "renewal_approved", "Renewal approved"
+        RENEWAL_REJECTED = "renewal_rejected", "Renewal rejected"
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
         SENT = "sent", "Sent"
         FAILED = "failed", "Failed"
 
-    nurse = models.ForeignKey(Nurse, on_delete=models.CASCADE, related_name="notifications")
+    nurse = models.ForeignKey(
+        Nurse,
+        on_delete=models.CASCADE,
+        related_name="notifications",
+        null=True,
+        blank=True,
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="notifications",
+        null=True,
+        blank=True,
+    )
     type = models.CharField(max_length=32, choices=Type.choices)
-    licence_expiry = models.DateField()
+    channel = models.CharField(max_length=16, default="email")
+    message = models.TextField(blank=True)
+    licence_expiry = models.DateField(null=True, blank=True)
     sent_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(
         max_length=16,
@@ -333,7 +450,8 @@ class Notification(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.get_type_display()} for {self.nurse}"
+        subject = self.nurse or self.user or "unknown recipient"
+        return f"{self.get_type_display()} for {subject}"
 
 
 class HRRegistrationRequest(models.Model):
@@ -344,10 +462,17 @@ class HRRegistrationRequest(models.Model):
 
     email = models.EmailField(unique=True)
     hospital_name = models.CharField(max_length=255)
+    normalized_name = models.CharField(max_length=255, blank=True, default="", db_index=True)
     employer_type = models.CharField(max_length=32, choices=Employer.Type.choices, default=Employer.Type.HOSPITAL)
     lga = models.CharField(max_length=120)
     contact_email = models.EmailField(blank=True)
-    password = models.CharField(max_length=128)
+    employer = models.ForeignKey(
+        Employer,
+        on_delete=models.SET_NULL,
+        related_name="hr_registration_requests",
+        null=True,
+        blank=True,
+    )
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
     reviewed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -358,6 +483,7 @@ class HRRegistrationRequest(models.Model):
     )
     reviewed_at = models.DateTimeField(null=True, blank=True)
     reason = models.TextField(blank=True)
+    review_notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -368,9 +494,5 @@ class HRRegistrationRequest(models.Model):
         return f"{self.email} ({self.status})"
 
     def save(self, *args, **kwargs):
-        if self.password:
-            try:
-                identify_hasher(self.password)
-            except ValueError:
-                self.password = make_password(self.password)
+        self.normalized_name = normalize_employer_name(self.hospital_name)
         super().save(*args, **kwargs)

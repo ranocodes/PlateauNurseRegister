@@ -440,27 +440,29 @@ class RegistryAPITests(TestCase):
         self.nurse.refresh_from_db()
         self.assertEqual(self.nurse.licence_expiry.isoformat(), new_expiry)
 
-    def test_hr_registration_password_is_hashed_and_review_activates_account(self):
+    def test_hr_registration_approval_creates_invited_portal_account(self):
         payload = {
             "email": "hospital.hr@example.test", "hospital_name": "New Hospital",
             "employer_type": "hospital", "lga": "Jos East", "contact_email": "contact@example.test",
-            "password": "StrongPass123!",
         }
         response = self.client.post("/api/v1/hr/register/", payload, format="json")
         self.assertEqual(response.status_code, 201)
         application = HRRegistrationRequest.objects.get(pk=response.data["id"])
-        self.assertNotEqual(application.password, payload["password"])
+        self.assertFalse(hasattr(application, "password"))
 
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
         queue = self.client.get("/api/v1/admin/hr-registrations/")
         self.assertEqual(queue.status_code, 200)
         result = self.client.post(f"/api/v1/admin/hr-registrations/{application.pk}/", {"action": "approve"})
-        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.status_code, 200, result.data)
         hr_user = User.objects.get(email=payload["email"])
-        self.assertTrue(hr_user.check_password(payload["password"]))
+        self.assertFalse(hr_user.has_usable_password())
+        self.assertFalse(hr_user.is_staff)
         self.assertTrue(hr_user.groups.filter(name="HR").exists())
+        hr_user.set_password("StrongPass123!")
+        hr_user.save(update_fields=["password"])
         login = self.client.post("/api/v1/auth/token/", {
-            "email": payload["email"], "password": payload["password"],
+            "email": payload["email"], "password": "StrongPass123!",
         }, format="json")
         self.assertEqual(login.status_code, 200)
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {login.data['token']}")
@@ -540,7 +542,7 @@ class RegistryAPITests(TestCase):
     def test_supervisor_can_review_hr_registration(self):
         application = HRRegistrationRequest.objects.create(
             email="reviewed.hr@example.test", hospital_name="Reviewed Hospital",
-            employer_type="hospital", lga="Jos North", password="StrongPass123!",
+            employer_type="hospital", lga="Jos North",
         )
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.reviewer).key}")
         response = self.client.get("/api/v1/admin/hr-registrations/")
@@ -598,6 +600,7 @@ class RegistryAPITests(TestCase):
         self.assertEqual(created.status_code, 201, created.data)
         user = User.objects.get(email=payload["email"])
         self.assertTrue(user.groups.filter(name="HR").exists())
+        self.assertFalse(user.is_staff)
         edited = self.client.patch(f"/api/v1/admin/hr-users/{user.pk}/", {"is_active": "false"}, format="json")
         self.assertEqual(edited.status_code, 200, edited.data)
         user.refresh_from_db()

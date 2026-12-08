@@ -169,7 +169,7 @@ RATELIMIT_USE_CACHE = "default"
 RATELIMIT_ENABLE = env.bool("RATELIMIT_ENABLE", default=True)
 RATELIMIT_VIEW = "registry.views.ratelimited"
 
-PUBLIC_VERIFY_RATE = env("PUBLIC_VERIFY_RATE", default="30/m")
+PUBLIC_VERIFY_RATE = env("PUBLIC_VERIFY_RATE", default="10/m")
 LICENCE_EXPIRY_WARNING_DAYS = env.int("LICENCE_EXPIRY_WARNING_DAYS", default=180)
 CARD_LINK_MAX_AGE = env.int("CARD_LINK_MAX_AGE", default=604800)
 CARD_LINK_SALT = env("CARD_LINK_SALT", default="registry.card")
