@@ -21,6 +21,7 @@ def _nurse_photo_url(obj, request=None):
 class PublicNurseSerializer(serializers.ModelSerializer):
     licence_status = serializers.SerializerMethodField()
     photo_url = serializers.SerializerMethodField()
+    qr_url = serializers.SerializerMethodField()
     employer = serializers.SerializerMethodField()
     public_state = serializers.SerializerMethodField()
 
@@ -30,6 +31,7 @@ class PublicNurseSerializer(serializers.ModelSerializer):
             "nanm_id",
             "full_name",
             "photo_url",
+            "qr_url",
             "licence_status",
             "public_state",
             "licence_expiry",
@@ -52,6 +54,15 @@ class PublicNurseSerializer(serializers.ModelSerializer):
         if not obj.photo:
             return ""
         return _nurse_photo_url(obj, self.context.get("request"))
+
+    def get_qr_url(self, obj):
+        if not obj.nanm_id:
+            return ""
+        qr_path = reverse("registry:nurse_qr", args=[obj.nanm_id])
+        request = self.context.get("request")
+        if request is not None:
+            return request.build_absolute_uri(qr_path)
+        return qr_path
 
     def get_employer(self, obj):
         return obj.employer.name if obj.employer else ""

@@ -100,6 +100,10 @@ class RegistryAPITests(TestCase):
         self.assertEqual(response.data["full_name"], self.nurse.full_name)
         self.assertEqual(response.data["employer"], self.employer.name)
         self.assertIn("licence_status", response.data)
+        self.assertIn(
+            f"/verify/{self.nurse.nanm_id}/qr/",
+            response.data["qr_url"],
+        )
 
     def test_public_card_returns_minimal_signed_payload(self):
         token = signing.dumps(
