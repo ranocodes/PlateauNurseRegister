@@ -1,5 +1,7 @@
+import secrets
+
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from .permissions import can_reveal_nin, is_hr, is_staff_reviewer, is_super_admin
@@ -64,10 +66,11 @@ def transition_nurse(actor, nurse, new_status, reason="", event=None):
 
     with transaction.atomic():
         nurse = Nurse.objects.select_for_update().get(pk=nurse.pk)
-        # Preserve an already‑issued NANNM ID when re‑approving
+        # Preserve an already-issued NANNM ID when re-approving
+        issued_nanm_id = False
         if new_status == "approved" and not nurse.nanm_id:
-            # Issue a new NANNM ID inside the same transaction
-            nurse.nanm_id = _next_nanm_id()
+            nurse.nanm_id = _generate_nanm_id()
+            issued_nanm_id = True
 
         if new_status == "flagged":
             Flag.objects.create(
@@ -85,15 +88,23 @@ def transition_nurse(actor, nurse, new_status, reason="", event=None):
         elif new_status in {Nurse.RecordStatus.APPROVED, Nurse.RecordStatus.PENDING}:
             nurse.general_comment = ""
             nurse.review_feedback = {}
-        nurse.save(
-            update_fields=[
-                "record_status",
-                "nanm_id",
-                "general_comment",
-                "review_feedback",
-                "updated_at",
-            ]
-        )
+        for attempt in range(10):
+            try:
+                with transaction.atomic():
+                    nurse.save(
+                        update_fields=[
+                            "record_status",
+                            "nanm_id",
+                            "general_comment",
+                            "review_feedback",
+                            "updated_at",
+                        ]
+                    )
+                break
+            except IntegrityError:
+                if not issued_nanm_id or attempt == 9:
+                    raise
+                nurse.nanm_id = _generate_nanm_id()
 
         # Write audit entry
         from auditlog import get_logentry_model
@@ -276,37 +287,19 @@ def reject_employment(actor, nurse_pk, reason):
     return nurse
 
 
-def _next_nanm_id():
-    """Return the next ``PLT-NUR-{n:06d}`` ID inside a transaction.
+def _generate_nanm_id():
+    """Return a random unused ``PLT-NUR-{n:06d}`` ID.
 
-    The function looks at the current maximum suffix and adds one,
-    retrying once on ``IntegrityError`` in case of a race.
+    IDs are non-sequential so issued registry numbers cannot be guessed from
+    one another. The unique database constraint remains the final guard.
     """
     from .models import Nurse
 
-    last = (
-        Nurse.objects.filter(nanm_id__startswith="PLT-NUR-")
-        .order_by("-nanm_id")
-        .values_list("nanm_id", flat=True)
-        .first()
-    )
-    if last:
-        try:
-            suffix = int(last.split("-")[2])
-        except (ValueError, IndexError):
-            suffix = 0
-    else:
-        suffix = 0
-    new_suffix = suffix + 1
-    new_id = f"PLT-NUR-{new_suffix:06d}"
-    # Retry once on race condition
-    try:
-        # No actual save here – the ID is issued and then saved in
-        # ``transition_nurse`` where the unique constraint is enforced.
-        return new_id
-    except Exception:
-        # If another process created the same ID, just increment again.
-        return _next_nanm_id()
+    for _ in range(20):
+        candidate = f"PLT-NUR-{secrets.randbelow(999_999) + 1:06d}"
+        if not Nurse.objects.filter(nanm_id=candidate).exists():
+            return candidate
+    raise ValidationError("Could not allocate a unique NANNM ID. Try again.")
 
 
 def _audit(instance, actor, event, detail="", **extra):

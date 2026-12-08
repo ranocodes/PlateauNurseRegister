@@ -3,6 +3,7 @@ import tempfile
 from datetime import timedelta
 from io import BytesIO, StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from auditlog.models import LogEntry
 from cryptography.fernet import Fernet
@@ -35,7 +36,13 @@ from .permissions import (
     is_reviewer,
     nurses_for_user,
 )
-from .services import reveal_nin, revoke_nurse, suspend_nurse, transition_nurse
+from .services import (
+    _generate_nanm_id,
+    reveal_nin,
+    revoke_nurse,
+    suspend_nurse,
+    transition_nurse,
+)
 from .views import _serve_media
 
 User = get_user_model()
@@ -198,6 +205,20 @@ class CoreModelTests(RegistryTestBase):
                     employer=self.employer,
                     record_status="bogus",
                 )
+
+    def test_approval_issues_random_nanm_id(self):
+        nurse = self.create_nurse(full_name="Random ID Nurse")
+        transition_nurse(self.supervisor, nurse, "approved")
+        nurse.refresh_from_db()
+        self.assertRegex(nurse.nanm_id, r"^PLT-NUR-\d{6}$")
+
+    def test_nanm_id_generation_uses_random_value(self):
+        self.create_nurse(
+            nanm_id="PLT-NUR-000123",
+            record_status=Nurse.RecordStatus.APPROVED,
+        )
+        with patch("registry.services.secrets.randbelow", side_effect=[122, 455]):
+            self.assertEqual(_generate_nanm_id(), "PLT-NUR-000456")
 
     def test_nanm_id_is_unique(self):
         self.create_nurse(
