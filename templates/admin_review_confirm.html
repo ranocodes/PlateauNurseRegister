@@ -9,7 +9,9 @@
   <form method="post" action="">
     <input type="hidden" name="post" value="yes">
     <input type="hidden" name="action" value="{{ action }}">
-    {% if nurses %}
+    {% if facility %}
+      <p>Are you sure you want to {{ action|lower }} the facility {{ facility.name }}?</p>
+    {% elif nurses %}
       <p>Are you sure you want to {{ action|lower }} the following nurse(s)?</p>
       <ul>
       {% for nurse in nurses %}

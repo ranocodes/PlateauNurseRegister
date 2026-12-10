@@ -44,15 +44,18 @@ Example response:
   "full_name": "Amina Musa",
   "photo_url": "http://localhost:8000/media/nurse_photos/....jpg",
   "licence_status": "Licensed",
+  "public_state": "valid",
   "licence_expiry": "2027-05-12",
-  "employer": "Plateau Specialist Hospital",
-  "record_status": "approved"
+  "employer": "Plateau Specialist Hospital"
 }
 ```
 
 Notes:
 - This is the main public verification endpoint.
+- `public_state` is one of `valid`, `expiring`, `expired`, or `not_public`.
+- When `public_state` is `not_public` (pending, rejected, flagged, corrections requested), the body is only `{ "nanm_id": ..., "public_state": "not_public" }`.
 - It returns only the public data contract, not private identifiers such as NIN.
+- Rate limited to 10 lookups per minute per client.
 
 ---
 
@@ -201,6 +204,27 @@ Example response:
 }
 ```
 
+The profile response also includes `general_comment`, `flagged_fields`,
+`employment_status`, and `employer_rejection_reason` when applicable.
+
+#### `PATCH /api/v1/nurse/profile/`
+Update the nurse's editable profile details.
+
+- Auth: required; the authenticated nurse may only update their own profile
+- Supported fields: `full_name`, `phone`, `ward`, `cadre`, and `photo`
+- The card's licence and registration details are not editable through this route
+
+#### `PATCH /api/v1/nurse/resubmit/`
+Submit requested application corrections as multipart form data.
+
+- Auth: required; the authenticated nurse may only update their own application
+- Available only while the application is rejected or corrections are requested
+- Accepted fields include `full_name`, `phone`, `nin`, licence details, employer,
+  ward, `licence_scan`, and `selfie`
+- When field-level feedback exists, only requested fields may be changed
+- Successful submission clears reviewer feedback and returns the application to
+  `pending`
+
 #### `POST /api/v1/nurse/renew/`
 Submit a renewal application for a nurse's licence.
 
@@ -240,7 +264,8 @@ Return nurse document activity and notifications.
       "uploaded_at": "2026-11-03T10:15:00Z",
       "decision": "approved",
       "reason": "",
-      "proposed_expiry": null
+      "proposed_expiry": null,
+      "read_at": null
     }
   ],
   "notifications": [
@@ -249,11 +274,21 @@ Return nurse document activity and notifications.
       "type": "expiry_reminder",
       "licence_expiry": "2027-01-15",
       "sent_at": "2026-11-03T10:00:00Z",
-      "status": "sent"
+      "status": "sent",
+      "read_at": null
     }
   ]
 }
 ```
+
+#### `POST /api/v1/nurse/notifications/read/`
+Persist read state for nurse-owned documents and notifications. Send
+`{"document_ids":[8],"notification_ids":[2]}` to mark selected items; an empty
+object marks all of the nurse's activity items as read.
+
+#### `GET /api/v1/nurse/documents/<pk>/content/`
+Stream a private licence document owned by the authenticated nurse. Other
+nurses' documents return `404`.
 
 #### `GET /api/v1/nurse/card/`
 Generate card metadata for an approved nurse.
@@ -345,6 +380,17 @@ Success response:
   "employer_confirmed_at": "2026-11-03T12:10:00Z"
 }
 ```
+
+#### `POST /api/v1/hr/nurses/<pk>/reject-employment/`
+Record that a nurse is not employed at the HR user's institution.
+
+- Auth: required; HR role only
+- Requires a non-empty `reason`
+- The operation is employer-scoped and does not change licence or registry status
+
+#### `GET /api/v1/hr/documents/<pk>/content/`
+Stream a private document belonging to a nurse associated with the HR user's
+employer. Documents outside that employer return `404`.
 
 #### `POST /api/v1/hr/register/`
 Submit an HR registration request.
@@ -480,6 +526,10 @@ Query params:
 - `search` — free-text filter
 - `status` — nurse record status
 - `employer` — employer id
+- `ordering` — supported fields include `created_at`, `full_name`,
+  `licence_expiry`, `record_status`, and `employer__name`
+- `page` — enables page-number pagination (50 records per page), returning
+  `count`, `next`, `previous`, and `results`
 
 #### `GET /api/v1/admin/nurses/<pk>/`
 Return a single nurse record with document metadata.
@@ -496,6 +546,87 @@ Update a nurse record.
 
 #### `DELETE /api/v1/admin/nurses/<pk>/`
 Delete a nurse record.
+
+#### `GET /api/v1/admin/nurses/export/`
+Export all nurse records matching the supported nurse-list filters as CSV.
+Super-admin access only.
+
+#### `GET /api/v1/admin/audit-logs/`
+Search the latest audit events by `actor`, `action`, and `search`. Results are
+page-number paginated, 50 events per page. Super-admin access only.
+
+#### `GET|POST /api/v1/admin/employers/`
+List and create employers. Supports `search` on GET. Super-admin access only.
+
+#### `POST /api/v1/admin/employers/merge/`
+Merge a duplicate employer into a target. Super-admin access only.
+
+Request body:
+
+```json
+{ "source_id": 12, "target_id": 4 }
+```
+
+Moves nurses, HR accounts, and employer requests to the target, deletes the
+source, audits `employer_merged`, and notifies affected HR users.
+
+#### `GET /api/v1/admin/employer-requests/`
+List unlisted-employer requests. Staff reviewer access. Defaults to
+`?status=pending`; accepts `approved`.
+
+Each row:
+
+```json
+{
+  "id": 3,
+  "nurse_id": 42,
+  "nurse_name": "Grace Ibrahim",
+  "requested_name": "Faith Clinic",
+  "normalized_name": "faith clinic",
+  "type": "clinic",
+  "lga": "Jos South",
+  "contact_email": "hr@faithclinic.example",
+  "status": "pending",
+  "reason": "",
+  "employer_id": null,
+  "created_at": "2026-12-08T10:00:00Z"
+}
+```
+
+#### `POST /api/v1/admin/employer-requests/<pk>/`
+Review an employer request. Staff reviewer access.
+
+```json
+{
+  "action": "approve",
+  "lga": "Jos South",
+  "employer_type": "clinic",
+  "reason": ""
+}
+```
+
+- `approve` creates an approved employer, links the nurse, and notifies them.
+- `reject` requires `reason`.
+- Returns `{ "id": ..., "status": "approved" | "rejected" }`.
+
+#### `POST /api/v1/admin/staff/`
+Create a staff account. Super-admin access only.
+
+```json
+{
+  "email": "staff@example.com",
+  "role": "supervisor",
+  "employer_ids": [],
+  "password": null
+}
+```
+
+Valid roles: `supervisor`, `super_admin`, `hr`. `hr` requires
+`employer_ids`. Omit `password` to create an unusable password and email an
+invite link for the user to set their own.
+
+#### `GET|PATCH /api/v1/admin/employers/<pk>/`
+Retrieve or update an employer. Super-admin access only.
 
 #### `GET /api/v1/admin/hr-users/`
 List HR user accounts.

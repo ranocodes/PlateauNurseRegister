@@ -2,7 +2,11 @@
 __pycache__/
 *.py[codz]
 *$py.class
-
+node_modules/
+.opencode/
+opencode.json
+package-lock.json
+package.json
 # C extensions
 *.so
 
@@ -222,3 +226,5 @@ __marimo__/
 # Project runtime artifacts
 media/
 staticfiles/
+
+backups/

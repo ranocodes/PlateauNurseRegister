@@ -14,13 +14,30 @@ SECRET_KEY = env("DJANGO_SECRET_KEY", default="")
 DEBUG = env.bool("DJANGO_DEBUG", default=False)
 if not SECRET_KEY:
     raise RuntimeError("DJANGO_SECRET_KEY must be configured before starting Django.")
-ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["localhost", "127.0.0.1", "testserver"])
-CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
-FRONTEND_ORIGINS = env.list(
-    "FRONTEND_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173"],
+DEFAULT_HOSTS = [
+    "localhost",
+    "127.0.0.1",
+    "plateaunurseregister.pxxlspace.cv",
+]
+ALLOWED_HOSTS = sorted(set(DEFAULT_HOSTS + env.list("ALLOWED_HOSTS", default=[])))
+CSRF_TRUSTED_ORIGINS = sorted(
+    set(
+        ["https://plateaunurseregister.pxxlspace.cv"]
+        + env.list("CSRF_TRUSTED_ORIGINS", default=[])
+    )
+)
+FRONTEND_ORIGINS = sorted(
+    set(
+        [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "https://plateaunurseregister.pxxlspace.cv",
+        ]
+        + env.list("FRONTEND_ORIGINS", default=[])
+    )
 )
 RATELIMIT_IP_META_KEY = env("RATELIMIT_IP_META_KEY", default="") or None
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_SSL_REDIRECT = env.bool("SECURE_SSL_REDIRECT", default=not DEBUG)
 SESSION_COOKIE_SECURE = env.bool("SESSION_COOKIE_SECURE", default=not DEBUG)
 CSRF_COOKIE_SECURE = env.bool("CSRF_COOKIE_SECURE", default=not DEBUG)
@@ -70,19 +87,6 @@ TEMPLATES = [
             ],
         },
     },
-    {
-        "BACKEND": "django.template.backends.jinja2.Jinja2",
-        "DIRS": [BASE_DIR / "templates"],
-        "APP_DIRS": True,
-        "OPTIONS": {
-            "environment": "config.jinja2.environment",
-            "context_processors": [
-                "django.template.context_processors.request",
-                "django.contrib.auth.context_processors.auth",
-                "django.contrib.messages.context_processors.messages",
-            ],
-        },
-    },
 ]
 
 WSGI_APPLICATION = "config.wsgi.application"
@@ -125,6 +129,29 @@ STATICFILES_DIRS = [BASE_DIR / "static"] if (BASE_DIR / "static").exists() else 
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
+SUPABASE_PROJECT_URL = env("SUPABASE_PROJECT_URL", default="").rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = env("SUPABASE_SERVICE_ROLE_KEY", default="")
+SUPABASE_STORAGE_BUCKET = env("SUPABASE_STORAGE_BUCKET", default="")
+SUPABASE_STORAGE_TIMEOUT = env.int("SUPABASE_STORAGE_TIMEOUT", default=30)
+
+if SUPABASE_PROJECT_URL and SUPABASE_SERVICE_ROLE_KEY and SUPABASE_STORAGE_BUCKET:
+    STORAGES = {
+        "default": {"BACKEND": "registry.storage.SupabaseStorage"},
+        "staticfiles": {
+            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+        },
+    }
+else:
+    STORAGES = {
+        "default": {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+            "OPTIONS": {"location": MEDIA_ROOT, "base_url": MEDIA_URL},
+        },
+        "staticfiles": {
+            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+        },
+    }
+
 PUBLIC_BASE_URL = env("PUBLIC_BASE_URL", default="http://localhost:8000")
 FRONTEND_BASE_URL = env("FRONTEND_BASE_URL", default="http://localhost:5173").rstrip("/")
 REMINDER_DAYS = env.int("REMINDER_DAYS", default=30)
@@ -155,12 +182,13 @@ RATELIMIT_USE_CACHE = "default"
 RATELIMIT_ENABLE = env.bool("RATELIMIT_ENABLE", default=True)
 RATELIMIT_VIEW = "registry.views.ratelimited"
 
-PUBLIC_VERIFY_RATE = env("PUBLIC_VERIFY_RATE", default="30/m")
+PUBLIC_VERIFY_RATE = env("PUBLIC_VERIFY_RATE", default="10/m")
 LICENCE_EXPIRY_WARNING_DAYS = env.int("LICENCE_EXPIRY_WARNING_DAYS", default=180)
 CARD_LINK_MAX_AGE = env.int("CARD_LINK_MAX_AGE", default=604800)
 CARD_LINK_SALT = env("CARD_LINK_SALT", default="registry.card")
 
 REST_FRAMEWORK = {
+    "EXCEPTION_HANDLER": "api.exceptions.api_exception_handler",
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
         "rest_framework.authentication.SessionAuthentication",

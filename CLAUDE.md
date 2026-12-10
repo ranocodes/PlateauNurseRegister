@@ -4,7 +4,7 @@ This file provides guidance to Claude Code when working in this repository.
 
 ## Project Overview
 
-Plateau State Nurse Registry and Licence Verification Platform: a four-day MVP for NANNM Plateau Chapter. Officers register nurses, supervisors review and approve records, approved nurses receive a printable ID card with a QR code, and the public verifies registration and licence status by NANNM ID or QR. Hospital HR gets a read-only, employer-scoped view. The demo must run on a laptop without Docker and remain usable immediately after the event.
+Plateau State Nurse Registry and Licence Verification Platform for the NANNM Plateau Chapter. The React/Vite frontend serves nurses, hospital HR, registry supervisors, and the public; Django provides the API, authentication, admin, and data services. Nurses can manage profiles and ID cards, HR confirms employment, registry staff review records, and the public verifies registration and licence status by NANNM ID or QR.
 
 The PRD is the source of truth: `.agents/PRDs/PRD.md`. Work items are `PNR-01` through `PNR-30` in `.agents/stories/plateau-nurse-register-stories.md` and GitHub issues on `ranocodes/PlateauNurseRegister`.
 
@@ -16,20 +16,21 @@ The PRD is the source of truth: `.agents/PRDs/PRD.md`. Work items are `PNR-01` t
 |---|---|
 | Python 3.12+ | Runtime |
 | Django | Auth, admin, ORM, migrations, forms, email, test runner |
-| Jinja2 template backend | Server-rendered registration, verification, and card pages |
-| Django REST Framework | Thin `/api/v1/` API for a future Vite frontend |
-| DRF TokenAuthentication | API auth; no JWT package |
-| SQLite / PostgreSQL | SQLite for the laptop demo; PostgreSQL via `DATABASE_URL` when hosted |
+| Django templates | Django admin action confirmation |
+| Django REST Framework | `/api/v1/` API used by the React frontend |
+| DRF TokenAuthentication | Frontend API auth; Django admin also uses sessions |
+| React + Vite | Separate responsive portal frontend |
+| SQLite / PostgreSQL | SQLite locally; PostgreSQL via `DATABASE_URL` when hosted |
+| Supabase Storage | Optional private media storage configured through backend environment variables |
 | django-auditlog | Audit trail; no custom audit table |
 | django-ratelimit | Public verification throttling |
 | qrcode + Pillow | In-process QR generation |
 | cryptography (Fernet) | NIN encryption at rest |
 | django-environ | Environment configuration |
-| WhiteNoise + Gunicorn | Optional VPS deployment |
 | Django SMTP email backend | Expiry reminders through any SMTP provider |
-| Django test runner | Smoke tests for core flows |
+| Redis | Optional shared cache via `CACHE_URL`; local runs use in-memory cache |
 
-**Not used in the MVP:** Docker, Celery, Redis, S3/`django-storages`, WeasyPrint/xhtml2pdf, React/Next.js, Sentry, JWT packages.
+**Not used:** Docker, Celery, S3/`django-storages`, WeasyPrint/xhtml2pdf, Sentry, JWT packages.
 
 **Dependency policy:** Django built-ins first. Add a maintained package only where Django has no built-in. Do not hand-roll audit, rate limiting, QR, encryption, or env parsing. Justify every new dependency.
 
@@ -48,10 +49,7 @@ python manage.py runserver
 # Tests
 python manage.py test
 
-# Demo data (planned)
-python manage.py seed_demo
-
-# Expiry reminders (planned)
+# Expiry reminders
 python manage.py send_expiry_reminders
 
 # Validation before committing
@@ -70,16 +68,15 @@ Lint is optional and not configured yet. If `ruff` is added, run `ruff check .`.
 config/                  # Django project settings and root URLs
 registry/                # Core domain app
   models.py              # Nurse, LicenceDocument, Employer, Flag, Notification
-  admin.py               # Review queue, actions, HR scoping, CSV export
-  forms.py               # Registration and renewal forms
-  views.py               # Registration, public verify, ID card, protected media
+  admin.py               # Django admin actions and HR scoping
+  forms.py               # Registration and upload validation
+  views.py               # Frontend redirects and protected media/document views
   services.py            # Approve, reject, flag, suspend, revoke, renew, status
   urls.py
-  management/commands/   # seed_demo, send_expiry_reminders
+  management/commands/   # setup_groups, send_expiry_reminders
   tests.py
-api/                     # DRF serializers, views, URLs
-templates/               # base.html, register.html, verify.html, card.html, email/
-static/                  # Small hand-written CSS; no frontend framework
+api/                     # DRF serializers, views, URLs, middleware, tests
+templates/               # Django admin review confirmation
 media/                   # Private uploads; never under the web root
 manage.py
 requirements.txt
@@ -87,9 +84,9 @@ requirements.txt
 README.md
 ```
 
-**Data flow:** Browser → Django session auth → custom views or Django admin → `services.py` for multi-step actions → ORM → SQLite/PostgreSQL. Public verification and the QR endpoint read the same minimal serializer. Email goes through Django's SMTP backend. Management commands run manually for the demo and by cron on a VPS.
+**Data flow:** React frontend → `/api/v1/` with DRF token auth → `services.py` for state transitions → ORM → SQLite/PostgreSQL. Django admin remains available at `/django-admin/`. Public verification and QR links use the same minimal public record fields. Email goes through Django's SMTP backend. Management commands run manually or by cron.
 
-**Current state:** only the `config/` scaffold exists. `registry/`, `api/`, `templates/`, `static/`, `requirements.txt`, and `.env.example` still need to be created. `db.sqlite3` is empty. Build in PRD phase order (Day 1 → Day 4).
+**Current state:** the backend and separate React portal are implemented. Use the README for local setup, API handoff documentation for endpoint contracts, and the PRD/stories for product history and scope.
 
 ---
 
@@ -111,37 +108,37 @@ README.md
 - QR encodes `PUBLIC_BASE_URL/verify/<nanm_id>`. Generate on request; never store QR files.
 
 ### Permissions
-- Groups: `Officer`, `Supervisor`, `Super Admin`, `HR`.
+- Groups: `Supervisor`, `Super Admin`, `HR`.
 - HR scoping comes from `Employer.hr_users`; filter querysets, never trust a URL.
-- Officers review. Only Supervisor and above approve renewals, suspend, or revoke.
+- Supervisors and Super Admins review records and perform privileged status transitions.
 - Super Admin alone exports CSV and sees the full audit log.
 
 ### Security
 - Encrypt NIN with Fernet before saving; store `nin_encrypted` and `nin_last4` only. Never store plaintext.
-- Reveal NIN only to Officer, Supervisor, or Super Admin; audit every reveal.
+- Reveal NIN only to Supervisor or Super Admin; audit every reveal.
 - Never expose NIN, licence number, phone, email, ward, or address publicly or to HR.
 - Serve media only through permission-checked Django views. No public media URLs, no path traversal.
 - Validate upload content type, extension, size, and image/PDF parsing server-side.
 - Rate-limit public verification; keep the honeypot; no public list or search-by-name endpoint.
-- Use `DEBUG=False` outside local demo. Secrets live in `.env`, never in the repo.
-- Demo data must be fake. No real nurse PII.
+- Use `DEBUG=False` outside local runs. Secrets live in `.env`, never in the repo.
+- Never create shared/default passwords or seed placeholder personal records.
 
-### Templates and frontend
-- Jinja2 backend, mobile-first, one column for forms.
-- No React, Vue, or build step in the MVP.
-- ID card uses a print stylesheet and the browser print dialog; no PDF library.
-- Keep CSS small and hand-written.
+### Frontend
+- The separate React/Vite app owns user-facing screens; avoid adding duplicate server-rendered portal pages.
+- Keep forms usable on narrow screens and show API validation errors to users.
+- Keep role-based access enforced by the API, not only hidden frontend controls.
 
 ### API
 - Version under `/api/v1/`.
 - DRF `TokenAuthentication`.
 - Reuse `services.py`; do not duplicate business logic in API views.
-- Public verification returns the same minimal fields as the web page.
+- Public verification returns only the approved public fields.
+- Nurse profile corrections, employment decisions, notifications, documents, audit events, and exports have explicit API contracts; keep `BACKEND_API_HANDOFF.md` aligned with changes.
 
 ### Status rules
-- Stored: `pending`, `approved`, `rejected`, `flagged`, `suspended`, `revoked`.
+- Stored: `pending`, `corrections_requested`, `approved`, `rejected`, `flagged`, `suspended`, `revoked`.
 - Computed colour: green > 180 days, yellow ≤ 180 days, red expired, grey pending, black flagged/suspended/revoked.
-- Valid transitions: `pending → approved|rejected|flagged`; `approved → suspended|revoked`; `suspended → approved|revoked`; `flagged → approved|rejected|revoked`; `rejected → pending` on re-upload; `revoked` is terminal.
+- Valid transitions: `pending → approved|rejected|flagged|corrections_requested`; `corrections_requested → pending`; `approved → suspended|revoked`; `suspended → approved|revoked`; `flagged → approved|rejected|revoked`; `rejected → pending` on resubmission; `revoked` is terminal.
 
 ---
 
@@ -169,7 +166,7 @@ Also confirm:
 - No secrets, real NINs, or real nurse data are staged.
 - `db.sqlite3` and `media/` are not committed.
 - Privileged actions still write audit entries.
-- The demo path still works end to end.
+- The main portal flows still work end to end.
 
 ---
 
@@ -177,14 +174,16 @@ Also confirm:
 
 | File | Purpose |
 |---|---|
-| `config/settings.py` | Settings, env parsing, database switch, email, media |
+| `config/settings.py` | Settings, env parsing, database, email, media, cache |
 | `config/urls.py` | Root URL configuration |
 | `manage.py` | Django entry point |
+| `api/urls.py` | Versioned API routes |
+| `BACKEND_API_HANDOFF.md` | Frontend API contracts |
 | `.agents/PRDs/PRD.md` | Product requirements and data model |
 | `.agents/stories/plateau-nurse-register-stories.md` | 30 implementation stories, dependencies, cut order |
 | `.claude/commands/` | Project workflow commands |
-| `.env.example` | Required environment variables (to create) |
-| `requirements.txt` | Pinned dependencies (to create) |
+| `.env.example` | Backend environment variable template |
+| `requirements.txt` | Backend dependencies |
 
 ---
 
@@ -201,9 +200,7 @@ Also confirm:
 
 ## Notes
 
-- Four working days. Cut from the bottom of Day 3 if time slips. Never cut registration, approval, or public verification.
-- Prefer the simplest thing that demos reliably. No infrastructure the laptop demo does not need.
-- The installed environment currently has Django 6.1.2; the PRD targets Django 5.x. Pin a version in `requirements.txt` before adding dependencies.
-- `settings.py` still uses the default `DjangoTemplates` backend; switch to Jinja2 as part of the scaffold work.
-- Add `media/` to `.gitignore` when private uploads are introduced.
+- Keep account creation and review flows simple, auditable, and production-safe.
+- Use only the infrastructure configured for the current environment.
+- Keep `media/`, local databases, secrets, and generated build output out of source control.
 - Do not commit unless explicitly asked.

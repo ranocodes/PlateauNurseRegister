@@ -1,14 +1,32 @@
 from django.contrib import admin, messages
 from django.http import HttpResponse
+from django.shortcuts import redirect
 from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.utils.html import format_html
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 
-from .forms import ReasonForm
-from .models import Employer, Flag, LicenceDocument, Notification, Nurse, HRRegistrationRequest
-from .permissions import is_hr
-from .services import approve_nurse, flag_nurse, reject_nurse
+from .models import (
+    Employer,
+    FacilityDepartment,
+    FacilityInvitation,
+    FacilityMembership,
+    Flag,
+    HRRegistrationRequest,
+    LicenceDocument,
+    Notification,
+    Nurse,
+)
+from .permissions import is_hr, is_staff_reviewer
+from .services import (
+    approve_facility,
+    approve_nurse,
+    flag_nurse,
+    reject_facility,
+    reject_nurse,
+    request_facility_changes,
+)
 
 
 class LicenceDocumentInline(admin.TabularInline):
@@ -171,7 +189,7 @@ class NurseAdmin(admin.ModelAdmin):
         if request.POST.get("post") == "yes":
             approve_nurse(request.user, nurse.pk)
             messages.success(request, "Nurse approved and NANNM ID issued.")
-            return redirect("registry:nurse_detail", pk=nurse.pk)
+            return redirect("admin:registry_nurse_change", object_id=nurse.pk)
         return TemplateResponse(
             request,
             "admin_review_confirm.html",
@@ -191,7 +209,7 @@ class NurseAdmin(admin.ModelAdmin):
                     continue
                 reject_nurse(request.user, nurse.pk, reason)
             messages.success(request, "Selected nurses rejected.")
-            return redirect("registry:nurse_changelist")
+            return redirect("admin:registry_nurse_changelist")
         return TemplateResponse(
             request,
             "admin_review_confirm.html",
@@ -211,7 +229,7 @@ class NurseAdmin(admin.ModelAdmin):
                     continue
                 flag_nurse(request.user, nurse.pk, reason)
             messages.success(request, "Selected nurses flagged.")
-            return redirect("registry:nurse_changelist")
+            return redirect("admin:registry_nurse_changelist")
         return TemplateResponse(
             request,
             "admin_review_confirm.html",
@@ -302,12 +320,152 @@ class NurseAdmin(admin.ModelAdmin):
         return False
 
 
+class FacilityDepartmentInline(admin.TabularInline):
+    model = FacilityDepartment
+    extra = 0
+    fields = ("name", "kind", "is_active")
+
+
+class FacilityMembershipInline(admin.TabularInline):
+    model = FacilityMembership
+    extra = 0
+    fields = ("user", "role", "status", "accepted_at")
+    readonly_fields = ("accepted_at",)
+
+
+class FacilityInvitationInline(admin.TabularInline):
+    model = FacilityInvitation
+    extra = 0
+    fields = ("email", "role", "status", "expires_at", "accepted_at")
+    readonly_fields = ("accepted_at",)
+
+
 @admin.register(Employer)
 class EmployerAdmin(admin.ModelAdmin):
-    list_display = ("name", "type", "lga", "approved")
-    list_filter = ("type", "approved", "lga")
-    search_fields = ("name", "lga", "contact_email")
+    list_display = (
+        "name",
+        "type",
+        "lga",
+        "onboarding_status",
+        "approved",
+        "department_total",
+        "member_total",
+    )
+    list_filter = ("type", "approved", "onboarding_status", "lga")
+    search_fields = ("name", "lga", "contact_email", "registration_number")
+    readonly_fields = (
+        "normalized_name",
+        "email_verified_at",
+        "onboarding_completed_at",
+        "reviewed_by",
+        "reviewed_at",
+        "created_at",
+    )
     filter_horizontal = ("hr_users",)
+    inlines = (FacilityDepartmentInline, FacilityMembershipInline, FacilityInvitationInline)
+    actions = ("approve_selected", "reject_selected", "request_changes_selected")
+
+    @admin.display(description="Departments")
+    def department_total(self, obj):
+        return obj.departments.count()
+
+    @admin.display(description="Members")
+    def member_total(self, obj):
+        return obj.memberships.filter(status=FacilityMembership.Status.ACTIVE).count()
+
+    def _require_reviewer(self, request):
+        if not is_staff_reviewer(request.user) and not request.user.is_superuser:
+            messages.error(request, "Only registry reviewers may review facilities.")
+            return False
+        return True
+
+    def _confirm(self, request, queryset, action):
+        if queryset.count() != 1:
+            messages.error(request, "Select exactly one facility.")
+            return None
+        return TemplateResponse(
+            request,
+            "admin_review_confirm.html",
+            {
+                "title": f"{action.replace('_', ' ').title()} facility",
+                "facility": queryset.first(),
+                "action": action,
+                "reason_required": action != "approve",
+            },
+        )
+
+    @admin.action(description="Approve selected facility")
+    def approve_selected(self, request, queryset):
+        if not self._require_reviewer(request):
+            return
+        if request.POST.get("post") != "yes":
+            return self._confirm(request, queryset, "approve")
+        try:
+            facility = approve_facility(request.user, queryset.first(), notes=request.POST.get("reason", ""))
+        except DjangoValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+            return
+        messages.success(request, f"{facility.name} approved.")
+        return redirect("admin:registry_employer_change", object_id=facility.pk)
+
+    @admin.action(description="Reject selected facility")
+    def reject_selected(self, request, queryset):
+        if not self._require_reviewer(request):
+            return
+        if request.POST.get("post") != "yes":
+            return self._confirm(request, queryset, "reject")
+        reason = request.POST.get("reason", "").strip()
+        if not reason:
+            messages.error(request, "A reason is required for rejection.")
+            return
+        try:
+            facility = reject_facility(request.user, queryset.first(), reason)
+        except DjangoValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+            return
+        messages.success(request, f"{facility.name} rejected.")
+        return redirect("admin:registry_employer_changelist")
+
+    @admin.action(description="Request changes to selected facility")
+    def request_changes_selected(self, request, queryset):
+        if not self._require_reviewer(request):
+            return
+        if request.POST.get("post") != "yes":
+            return self._confirm(request, queryset, "request_changes")
+        reason = request.POST.get("reason", "").strip()
+        if not reason:
+            messages.error(request, "A reason is required when requesting changes.")
+            return
+        try:
+            facility = request_facility_changes(request.user, queryset.first(), reason)
+        except DjangoValidationError as exc:
+            messages.error(request, "; ".join(exc.messages))
+            return
+        messages.success(request, f"Changes requested from {facility.name}.")
+        return redirect("admin:registry_employer_changelist")
+
+
+@admin.register(FacilityDepartment)
+class FacilityDepartmentAdmin(admin.ModelAdmin):
+    list_display = ("name", "facility", "kind", "is_active")
+    list_filter = ("kind", "is_active")
+    search_fields = ("name", "facility__name")
+
+
+@admin.register(FacilityMembership)
+class FacilityMembershipAdmin(admin.ModelAdmin):
+    list_display = ("facility", "user", "role", "status", "accepted_at")
+    list_filter = ("role", "status")
+    search_fields = ("facility__name", "user__email", "user__first_name", "user__last_name")
+    raw_id_fields = ("facility", "user", "invited_by")
+
+
+@admin.register(FacilityInvitation)
+class FacilityInvitationAdmin(admin.ModelAdmin):
+    list_display = ("email", "facility", "role", "status", "expires_at", "created_at")
+    list_filter = ("role", "status")
+    search_fields = ("email", "facility__name")
+    raw_id_fields = ("facility", "created_by")
 
 
 @admin.register(LicenceDocument)

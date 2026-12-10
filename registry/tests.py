@@ -3,7 +3,7 @@ import tempfile
 from datetime import timedelta
 from io import BytesIO, StringIO
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import patch
 
 from auditlog.models import LogEntry
 from cryptography.fernet import Fernet
@@ -21,22 +21,38 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
+from rest_framework.test import APIClient
 
 from .crypto import decrypt_nin, encrypt_nin, get_fernet, hash_nin
 from .forms import MAX_UPLOAD_SIZE, _validate_upload
-from .models import Employer, Flag, LicenceDocument, Notification, Nurse, HRRegistrationRequest
+from .models import (
+    Employer,
+    EmployerRequest,
+    FacilityInvitation,
+    FacilityMembership,
+    Flag,
+    HRRegistrationRequest,
+    LicenceDocument,
+    Notification,
+    Nurse,
+)
 from .permissions import (
     HR,
-    OFFICER,
     SUPER_ADMIN,
     SUPERVISOR,
     can_reveal_nin,
     can_view_nurse_photo,
     filter_employers_for_user,
-    is_officer_or_above,
+    is_reviewer,
     nurses_for_user,
 )
-from .services import reveal_nin, revoke_nurse, suspend_nurse, transition_nurse
+from .services import (
+    _generate_nanm_id,
+    reveal_nin,
+    revoke_nurse,
+    suspend_nurse,
+    transition_nurse,
+)
 from .views import _serve_media
 
 User = get_user_model()
@@ -65,7 +81,21 @@ class RegistryTestBase(TestCase):
     @classmethod
     def setUpClass(cls):
         cls._media_root = tempfile.mkdtemp()
-        cls._media_override = override_settings(MEDIA_ROOT=cls._media_root)
+        cls._media_override = override_settings(
+            MEDIA_ROOT=cls._media_root,
+            STORAGES={
+                "default": {
+                    "BACKEND": "django.core.files.storage.FileSystemStorage",
+                    "OPTIONS": {
+                        "location": cls._media_root,
+                        "base_url": settings.MEDIA_URL,
+                    },
+                },
+                "staticfiles": {
+                    "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
+                },
+            },
+        )
         cls._media_override.enable()
         super().setUpClass()
 
@@ -92,10 +122,10 @@ class RegistryTestBase(TestCase):
             approved=True,
         )
 
-        cls.officer = User.objects.create_user(
-            username="officer", password="test-pass", is_staff=True
+        cls.reviewer = User.objects.create_user(
+            username="reviewer", password="test-pass", is_staff=True
         )
-        cls.officer.groups.add(Group.objects.get(name=OFFICER))
+        cls.reviewer.groups.add(Group.objects.get(name=SUPERVISOR))
         cls.supervisor = User.objects.create_user(
             username="supervisor", password="test-pass", is_staff=True
         )
@@ -186,6 +216,20 @@ class CoreModelTests(RegistryTestBase):
                     record_status="bogus",
                 )
 
+    def test_approval_issues_random_nanm_id(self):
+        nurse = self.create_nurse(full_name="Random ID Nurse")
+        transition_nurse(self.supervisor, nurse, "approved")
+        nurse.refresh_from_db()
+        self.assertRegex(nurse.nanm_id, r"^PLT-NUR-\d{6}$")
+
+    def test_nanm_id_generation_uses_random_value(self):
+        self.create_nurse(
+            nanm_id="PLT-NUR-000123",
+            record_status=Nurse.RecordStatus.APPROVED,
+        )
+        with patch("registry.services.secrets.randbelow", side_effect=[122, 455]):
+            self.assertEqual(_generate_nanm_id(), "PLT-NUR-000456")
+
     def test_nanm_id_is_unique(self):
         self.create_nurse(
             nanm_id="PLT-NUR-000001",
@@ -239,12 +283,12 @@ class CryptoAndAuditTests(RegistryTestBase):
             with self.assertRaises(ImproperlyConfigured):
                 get_fernet()
 
-    def test_reveal_nin_is_audited_for_officer(self):
+    def test_reveal_nin_is_audited_for_reviewer(self):
         nurse = self.create_nurse(nin="12345678901")
-        self.assertEqual(reveal_nin(self.officer, nurse), "12345678901")
+        self.assertEqual(reveal_nin(self.reviewer, nurse), "12345678901")
         self.assertTrue(
             LogEntry.objects.filter(
-                actor=self.officer,
+                actor=self.reviewer,
                 action=LogEntry.Action.ACCESS,
             ).exists()
         )
@@ -263,17 +307,17 @@ class CryptoAndAuditTests(RegistryTestBase):
 
 class PermissionTests(RegistryTestBase):
     def test_groups_exist_with_permissions(self):
-        for group_name in (OFFICER, SUPERVISOR, SUPER_ADMIN, HR):
+        for group_name in (SUPERVISOR, SUPER_ADMIN, HR):
             self.assertTrue(Group.objects.filter(name=group_name).exists())
             self.assertGreater(Group.objects.get(name=group_name).permissions.count(), 0)
 
     def test_role_helpers(self):
-        self.assertTrue(can_reveal_nin(self.officer))
+        self.assertTrue(can_reveal_nin(self.reviewer))
         self.assertTrue(can_reveal_nin(self.supervisor))
         self.assertTrue(can_reveal_nin(self.super_admin))
         self.assertFalse(can_reveal_nin(self.hr))
-        self.assertTrue(is_officer_or_above(self.supervisor))
-        self.assertFalse(is_officer_or_above(self.no_group))
+        self.assertTrue(is_reviewer(self.supervisor))
+        self.assertFalse(is_reviewer(self.no_group))
 
     def test_hr_scoping(self):
         own = self.create_nurse(full_name="Own Employer")
@@ -282,7 +326,7 @@ class PermissionTests(RegistryTestBase):
         self.assertEqual(list(nurses_for_user(self.hr)), [own])
         self.assertEqual(list(nurses_for_user(self.other_hr)), [other])
         self.assertEqual(nurses_for_user(self.no_group).count(), 0)
-        self.assertEqual(nurses_for_user(self.officer).count(), 2)
+        self.assertEqual(nurses_for_user(self.reviewer).count(), 2)
         self.assertEqual(list(filter_employers_for_user(self.hr)), [self.employer])
         self.assertEqual(filter_employers_for_user(self.no_group).count(), 0)
 
@@ -290,7 +334,7 @@ class PermissionTests(RegistryTestBase):
         nurse = self.create_nurse()
         self.assertTrue(can_view_nurse_photo(self.hr, nurse))
         self.assertFalse(can_view_nurse_photo(self.other_hr, nurse))
-        self.assertTrue(can_view_nurse_photo(self.officer, nurse))
+        self.assertTrue(can_view_nurse_photo(self.reviewer, nurse))
 
 
 class ProtectedMediaTests(RegistryTestBase):
@@ -326,8 +370,8 @@ class ProtectedMediaTests(RegistryTestBase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_officer_can_view_licence_document(self):
-        self.client.force_login(self.officer)
+    def test_reviewer_can_view_licence_document(self):
+        self.client.force_login(self.reviewer)
         response = self.client.get(
             reverse("registry:protected_document", args=[self.document.pk])
         )
@@ -347,116 +391,137 @@ class ProtectedMediaTests(RegistryTestBase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_path_traversal_is_rejected(self):
-        outside_dir = Path(tempfile.mkdtemp())
-        outside = outside_dir / "secret.txt"
-        outside.write_text("secret", encoding="utf-8")
-        try:
-            with self.assertRaises(Http404):
-                _serve_media(SimpleNamespace(path=str(outside)))
-        finally:
-            shutil.rmtree(outside_dir, ignore_errors=True)
+    def test_unreadable_storage_file_returns_404(self):
+        class MissingFile:
+            name = "missing.jpg"
+
+            def open(self, mode="rb"):
+                raise OSError("missing")
+
+        with self.assertRaises(Http404):
+            _serve_media(MissingFile())
 
 
 class RegistrationTests(RegistryTestBase):
-    def test_anonymous_is_redirected_to_login(self):
+    def test_legacy_registration_route_redirects_to_react(self):
         response = self.client.get(reverse("registry:register"))
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Register")
-
-    def test_hr_cannot_open_or_submit_registration(self):
-        self.client.force_login(self.hr)
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(),
-        )
-        self.assertEqual(response.status_code, 302)
-
-    def test_officer_and_supervisor_are_not_publicly_self_service(self):
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-        self.client.force_login(self.hr)
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-
-    def test_valid_registration_creates_pending_nurse_with_consent(self):
-        self.client.force_login(self.officer)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(),
-        )
-
-        nurse = Nurse.objects.get(full_name="New Nurse")
         self.assertRedirects(
             response,
-            reverse("registry:registration_success", args=[nurse.pk]),
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
         )
+
+    def test_hr_cannot_submit_legacy_registration(self):
+        self.client.force_login(self.hr)
+        response = self.client.post(
+            reverse("registry:register"),
+            self.registration_data(),
+        )
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
+        )
+        self.assertFalse(Nurse.objects.filter(full_name="New Nurse").exists())
+
+    def test_registration_success_redirects_to_dashboard(self):
+        nurse = self.create_nurse()
+        response = self.client.get(
+            reverse("registry:registration_success", args=[nurse.pk])
+        )
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/dashboard",
+            fetch_redirect_response=False,
+        )
+
+    def test_api_registration_creates_pending_nurse_with_consent(self):
+        client = APIClient()
+        data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
+        )
+        response = client.post("/api/v1/register/", data, format="multipart")
+
+        self.assertEqual(response.status_code, 201)
+        nurse = Nurse.objects.get(full_name="New Nurse")
         self.assertEqual(nurse.record_status, Nurse.RecordStatus.PENDING)
-        self.assertEqual(nurse.created_by, self.officer)
         self.assertIsNotNone(nurse.consent_at)
         self.assertEqual(nurse.get_nin(), "12345678901")
         self.assertTrue(nurse.photo)
         self.assertEqual(nurse.documents.count(), 1)
 
-        success = self.client.get(
-            reverse("registry:registration_success", args=[nurse.pk])
+    def test_api_registration_requires_consent(self):
+        client = APIClient()
+        data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
         )
-        self.assertContains(success, nurse.reference)
-        self.assertContains(success, "Pending")
-
-    def test_consent_is_required(self):
-        self.client.force_login(self.officer)
-        data = self.registration_data()
         data.pop("consent")
-        response = self.client.post(reverse("registry:register"), data)
+        response = client.post("/api/v1/register/", data, format="multipart")
 
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "consent before registering")
+        self.assertEqual(response.status_code, 400)
         self.assertFalse(Nurse.objects.filter(full_name="New Nurse").exists())
 
-    def test_duplicate_nin_warns_and_can_be_confirmed(self):
+    def test_api_duplicate_nin_warns_and_can_be_confirmed(self):
         existing = self.create_nurse(nin="11111111111", licence_number="EXISTING-LIC")
-        self.client.force_login(self.officer)
+        client = APIClient()
         data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
             nin="11111111111",
             licence_number="NEW-LIC",
         )
 
-        response = self.client.post(reverse("registry:register"), data)
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Possible duplicate")
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("confirm_duplicate", response.data)
         self.assertEqual(Nurse.objects.count(), 1)
 
         data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
             nin="11111111111",
             licence_number="NEW-LIC",
             confirm_duplicate="on",
         )
-        response = self.client.post(reverse("registry:register"), data)
-        self.assertEqual(response.status_code, 302)
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 201)
         self.assertEqual(Nurse.objects.count(), 2)
         self.assertNotEqual(Nurse.objects.get(full_name="New Nurse").pk, existing.pk)
 
-    def test_duplicate_licence_number_warns(self):
+    def test_api_duplicate_licence_number_warns(self):
         self.create_nurse(nin="11111111111", licence_number="DUP-LIC")
-        self.client.force_login(self.officer)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(nin="22222222222", licence_number="dup-lic"),
+        client = APIClient()
+        response = client.post(
+            "/api/v1/register/",
+            self.registration_data(
+                email="new@example.test",
+                password="SecurePass123!",
+                nin="22222222222",
+                licence_number="dup-lic",
+            ),
+            format="multipart",
         )
 
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Possible duplicate")
-        self.assertContains(response, "licence number")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("confirm_duplicate", response.data)
+        self.assertEqual(Nurse.objects.count(), 1)
 
-    def test_no_duplicate_does_not_warn(self):
-        self.client.force_login(self.officer)
-        response = self.client.post(
-            reverse("registry:register"),
-            self.registration_data(nin="33333333333", licence_number="UNIQUE-LIC"),
-            follow=True,
+    def test_api_no_duplicate_creates_nurse(self):
+        client = APIClient()
+        response = client.post(
+            "/api/v1/register/",
+            self.registration_data(
+                email="new@example.test",
+                password="SecurePass123!",
+                nin="33333333333",
+                licence_number="UNIQUE-LIC",
+            ),
+            format="multipart",
         )
-        self.assertEqual(response.status_code, 200)
-        self.assertNotContains(response, "Possible duplicate")
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(Nurse.objects.filter(full_name="New Nurse").exists())
 
 
 class UploadValidationTests(RegistryTestBase):
@@ -498,21 +563,24 @@ class UploadValidationTests(RegistryTestBase):
         with self.assertRaisesMessage(Exception, "not a valid image"):
             _validate_upload(upload, "Selfie", allow_pdf=False)
 
-    def test_registration_page_has_camera_and_fallback(self):
-        self.client.force_login(self.officer)
+    def test_legacy_registration_page_redirects_to_react(self):
         response = self.client.get(reverse("registry:register"))
-        self.assertContains(response, "getUserMedia")
-        self.assertContains(response, "capture")
-        self.assertContains(response, 'type="file"')
-
-    def test_oversized_scan_shows_field_error(self):
-        self.client.force_login(self.officer)
-        data = self.registration_data(
-            licence_scan=pdf_upload(extra=b"0" * (MAX_UPLOAD_SIZE + 1))
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
         )
-        response = self.client.post(reverse("registry:register"), data)
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "10 MB or smaller")
+
+    def test_oversized_scan_returns_field_error(self):
+        client = APIClient()
+        data = self.registration_data(
+            email="new@example.test",
+            password="SecurePass123!",
+            licence_scan=pdf_upload(extra=b"0" * (MAX_UPLOAD_SIZE + 1)),
+        )
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("10 MB or smaller", str(response.data))
         self.assertFalse(Nurse.objects.filter(full_name="New Nurse").exists())
 
 
@@ -601,7 +669,7 @@ class AdminTests(RegistryTestBase):
 
         response = self.client.get(other_url)
         self.assertEqual(response.status_code, 302)
-        self.assertIn("/admin/", response["Location"])
+        self.assertIn("/django-admin/", response["Location"])
 
     def test_hr_is_not_allowed_to_edit_from_admin(self):
         nurse = self.create_nurse()
@@ -630,6 +698,10 @@ class AdminTests(RegistryTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, "Export selected nurses as CSV")
 
+    @override_settings(
+        RATELIMIT_ENABLE=False,
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    )
     def test_expiry_reminder_command_is_deduplicated(self):
         nurse = self.create_nurse(
             full_name="Reminder Nurse",
@@ -693,7 +765,7 @@ class AdminTests(RegistryTestBase):
 
 
 class HRWorkflowTests(RegistryTestBase):
-    def test_hr_self_registration_creates_pending_request(self):
+    def test_legacy_hr_registration_route_redirects_without_creating_request(self):
         response = self.client.post(
             reverse("registry:hr_registration"),
             {
@@ -705,44 +777,73 @@ class HRWorkflowTests(RegistryTestBase):
                 "password": "StrongPass123!",
             },
         )
-        self.assertEqual(response.status_code, 302)
-        self.assertTrue(
-            HRRegistrationRequest.objects.filter(email="hr@plateauhospital.test", status=HRRegistrationRequest.Status.PENDING).exists()
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/hospital/register",
+            fetch_redirect_response=False,
+        )
+        self.assertFalse(
+            HRRegistrationRequest.objects.filter(email="hr@plateauhospital.test").exists()
         )
 
-    def test_super_admin_approves_hr_registration_and_creates_user(self):
+    def test_hr_registration_api_is_closed(self):
+        response = self.client.post(
+            "/api/v1/hr/register/",
+            {
+                "email": "hr@plateauhospital.test",
+                "hospital_name": "Plateau Health Centre",
+                "employer_type": Employer.Type.HOSPITAL,
+                "lga": "Jos North",
+                "contact_email": "contact@plateauhospital.test",
+                "password": "StrongPass123!",
+            },
+        )
+        self.assertEqual(response.status_code, 410)
+        self.assertFalse(
+            HRRegistrationRequest.objects.filter(email="hr@plateauhospital.test").exists()
+        )
+
+    def test_legacy_hr_review_endpoint_is_closed(self):
         registration = HRRegistrationRequest.objects.create(
             email="approvedhr@plateauhospital.test",
             hospital_name="Approved Hospital",
             employer_type=Employer.Type.HOSPITAL,
             lga="Jos North",
             contact_email="admin@approvedhospital.test",
-            password="StrongPass123!",
         )
         self.client.force_login(self.super_admin)
+        legacy_response = self.client.get(
+            reverse("registry:approve_hr_registration", args=[registration.pk])
+        )
+        self.assertRedirects(
+            legacy_response,
+            f"{settings.FRONTEND_BASE_URL}/admin/facilities?tab=review",
+            fetch_redirect_response=False,
+        )
         response = self.client.post(
-            reverse("registry:approve_hr_registration", args=[registration.pk]),
+            f"/api/v1/admin/hr-registrations/{registration.pk}/",
             {"action": "approve"},
         )
-        self.assertEqual(response.status_code, 302)
-        user = User.objects.get(username="approvedhr")
-        self.assertTrue(user.groups.filter(name=HR).exists())
-        self.assertTrue(user.employers.filter(name="Approved Hospital").exists())
+        self.assertEqual(response.status_code, 410)
+        self.assertFalse(User.objects.filter(username="approvedhr").exists())
         registration.refresh_from_db()
-        self.assertEqual(registration.status, HRRegistrationRequest.Status.APPROVED)
+        self.assertEqual(registration.status, HRRegistrationRequest.Status.PENDING)
 
-    def test_officer_and_supervisor_are_not_publicly_self_service(self):
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
-        self.client.force_login(self.hr)
-        self.assertEqual(self.client.get(reverse("registry:register")).status_code, 200)
+    def test_reviewers_are_not_publicly_self_service(self):
+        response = self.client.get(reverse("registry:register"))
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/nurse/register",
+            fetch_redirect_response=False,
+        )
 
     def test_hr_can_verify_any_nurse_by_explicit_id(self):
         nurse = self.create_nurse(full_name="Other Employer Nurse", employer=self.other_employer, nanm_id="PLT-NUR-999999", record_status=Nurse.RecordStatus.APPROVED)
         self.client.force_login(self.hr)
-        response = self.client.get(reverse("registry:verify"), {"nanm_id": nurse.nanm_id})
+        response = self.client.get(f"/api/v1/verify/{nurse.nanm_id}/")
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, nurse.full_name)
-        self.assertContains(response, nurse.nanm_id)
+        self.assertEqual(response.json()["full_name"], nurse.full_name)
+        self.assertEqual(response.json()["nanm_id"], nurse.nanm_id)
 
 
 
@@ -754,12 +855,196 @@ class SmokeTests(RegistryTestBase):
         from django.test import Client
         client = Client()
         response = client.get('/verify/')
-        self.assertEqual(response.status_code, 200)
+        self.assertRedirects(
+            response,
+            f"{settings.FRONTEND_BASE_URL}/verify",
+            fetch_redirect_response=False,
+        )
     
     def test_admin_access(self):
         """Test admin access."""
         from django.test import Client
         client = Client()
         client.force_login(self.super_admin)
-        response = client.get('/admin/')
+        response = client.get('/django-admin/')
         self.assertEqual(response.status_code, 200)
+
+
+class FeatureWorkflowTests(RegistryTestBase):
+    def test_unlisted_employer_creates_request_without_linking(self):
+        from .models import EmployerRequest
+        from .services import request_employer
+
+        nurse = self.create_nurse()
+        result = request_employer(nurse, "Brand New Clinic", lga="Jos East")
+        nurse.refresh_from_db()
+        self.assertEqual(result["status"], "pending")
+        self.assertIsNone(nurse.employer)
+        request = EmployerRequest.objects.get(nurse=nurse)
+        self.assertEqual(request.normalized_name, "brand new clinic")
+        self.assertEqual(request.status, EmployerRequest.Status.PENDING)
+
+    def test_approved_employer_name_links_directly(self):
+        from .services import request_employer
+
+        nurse = self.create_nurse()
+        result = request_employer(nurse, "  DEMO   hospital ")
+        nurse.refresh_from_db()
+        self.assertEqual(result["status"], "linked")
+        self.assertEqual(nurse.employer, self.employer)
+
+    def test_review_employer_request_approves_and_links(self):
+        from .models import EmployerRequest
+        from .services import request_employer, review_employer_request
+
+        nurse = self.create_nurse()
+        result = request_employer(nurse, "Fresh Health Post", lga="Jos East")
+        record = review_employer_request(self.supervisor, result["request"].pk, True)
+        nurse.refresh_from_db()
+        record.refresh_from_db()
+        self.assertEqual(record.status, EmployerRequest.Status.APPROVED)
+        self.assertTrue(nurse.employer.approved)
+        self.assertEqual(nurse.employer.name, "Fresh Health Post")
+        self.assertTrue(
+            Notification.objects.filter(nurse=nurse, type="employer_request_approved").exists()
+        )
+
+    def test_merge_employers_moves_nurses_and_hr(self):
+        from .services import merge_employers
+
+        source = Employer.objects.create(name="Old Branch", lga="Jos East", approved=True)
+        source.hr_users.add(self.other_hr)
+        nurse = self.create_nurse(employer=source)
+        target = merge_employers(self.super_admin, source.pk, self.employer.pk)
+        nurse.refresh_from_db()
+        self.assertEqual(nurse.employer, target)
+        self.assertTrue(target.hr_users.filter(pk=self.other_hr.pk).exists())
+        self.assertFalse(Employer.objects.filter(pk=source.pk).exists())
+
+    def test_public_state_values(self):
+        today = timezone.localdate()
+        valid = self.create_nurse(
+            nanm_id="PLT-NUR-900001",
+            record_status=Nurse.RecordStatus.APPROVED,
+            licence_expiry=today + timedelta(days=365),
+        )
+        expiring = self.create_nurse(
+            nanm_id="PLT-NUR-900002",
+            record_status=Nurse.RecordStatus.APPROVED,
+            licence_expiry=today + timedelta(days=30),
+        )
+        expired = self.create_nurse(
+            nanm_id="PLT-NUR-900003",
+            record_status=Nurse.RecordStatus.APPROVED,
+            licence_expiry=today - timedelta(days=1),
+        )
+        pending = self.create_nurse(nanm_id="PLT-NUR-900004")
+        self.assertEqual(valid.public_state, "valid")
+        self.assertEqual(expiring.public_state, "expiring")
+        self.assertEqual(expired.public_state, "expired")
+        self.assertEqual(pending.public_state, "not_public")
+
+    def test_registration_with_unlisted_employer_opens_request(self):
+        from .models import EmployerRequest
+
+        client = APIClient()
+        data = self.registration_data(
+            employer="",
+            custom_employer_name="Unlisted Health Centre",
+            password="StrongPass123!",
+        )
+        response = client.post("/api/v1/register/", data, format="multipart")
+        self.assertEqual(response.status_code, 201, response.data)
+        nurse = Nurse.objects.get(full_name="New Nurse")
+        self.assertIsNone(nurse.employer)
+        self.assertTrue(
+            EmployerRequest.objects.filter(
+                nurse=nurse, requested_name="Unlisted Health Centre"
+            ).exists()
+        )
+
+
+class PrepareFacilityOnboardingCommandTests(TestCase):
+    def setUp(self):
+        self.hr_group, _ = Group.objects.get_or_create(name=HR)
+        self.hr_user = User.objects.create_user(
+            username="legacy-hr",
+            email="legacy-hr@example.test",
+            password="password",
+        )
+        self.hr_user.groups.add(self.hr_group)
+        self.employer = Employer.objects.create(
+            name="Legacy General Hospital",
+            lga="Jos North",
+            approved=True,
+            onboarding_status=Employer.OnboardingStatus.APPROVED,
+            email_verified_at=timezone.now(),
+        )
+        self.employer.hr_users.add(self.hr_user)
+        FacilityMembership.objects.create(
+            facility=self.employer,
+            user=self.hr_user,
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+        )
+        FacilityInvitation.objects.create(
+            facility=self.employer,
+            email="invitee@example.test",
+            token_hash="a" * 64,
+            created_by=self.hr_user,
+            expires_at=timezone.now() + timedelta(days=7),
+        )
+        self.nurse = Nurse.objects.create(
+            full_name="Legacy Nurse",
+            phone="08030000000",
+            email="legacy-nurse@example.test",
+            licence_number="NMCN-LEGACY-1",
+            licence_expiry=timezone.localdate() + timedelta(days=365),
+            employer=self.employer,
+        )
+        self.hr_request = HRRegistrationRequest.objects.create(
+            email="pending-hr@example.test",
+            hospital_name="Legacy General Hospital",
+            lga="Jos North",
+        )
+        self.employer_request = EmployerRequest.objects.create(
+            requested_name="Another Clinic",
+            lga="Jos South",
+            nurse=self.nurse,
+        )
+
+    def test_dry_run_reports_without_changes(self):
+        output = StringIO()
+        call_command("prepare_facility_onboarding", stdout=output)
+        self.employer.refresh_from_db()
+        self.assertTrue(self.employer.approved)
+        self.assertTrue(self.hr_user.groups.filter(name=HR).exists())
+        self.assertIn("Dry run", output.getvalue())
+
+    def test_reset_preserves_employers_and_nurses_but_revokes_hr_access(self):
+        call_command(
+            "prepare_facility_onboarding",
+            "--yes",
+            "--skip-backup",
+            stdout=StringIO(),
+        )
+        self.employer.refresh_from_db()
+        self.nurse.refresh_from_db()
+        self.hr_user.refresh_from_db()
+        self.hr_request.refresh_from_db()
+        self.employer_request.refresh_from_db()
+
+        self.assertFalse(self.employer.approved)
+        self.assertEqual(self.employer.onboarding_status, Employer.OnboardingStatus.DRAFT)
+        self.assertIsNone(self.employer.email_verified_at)
+        self.assertEqual(self.employer.hr_users.count(), 0)
+        self.assertEqual(FacilityMembership.objects.count(), 0)
+        self.assertEqual(FacilityInvitation.objects.count(), 0)
+
+        self.assertEqual(self.nurse.employer_id, self.employer.pk)
+        self.assertTrue(User.objects.filter(pk=self.hr_user.pk).exists())
+        self.assertFalse(self.hr_user.groups.filter(name=HR).exists())
+
+        self.assertEqual(self.hr_request.status, HRRegistrationRequest.Status.REJECTED)
+        self.assertIn("onboarding", self.hr_request.reason)
+        self.assertEqual(self.employer_request.status, EmployerRequest.Status.REJECTED)
+        self.assertIn("onboarding", self.employer_request.reason)

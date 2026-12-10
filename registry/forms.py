@@ -8,7 +8,7 @@ from django.utils import timezone
 from PIL import Image, UnidentifiedImageError
 
 from .crypto import hash_nin
-from .models import Employer, Nurse, HRRegistrationRequest
+from .models import Employer, Nurse
 
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024
 ALLOWED_SCAN_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
@@ -56,14 +56,6 @@ def _validate_upload(upload, label, allow_pdf):
         upload.seek(0)
 
     return upload
-
-
-class ReasonForm(forms.Form):
-    reason = forms.CharField(
-        label="Reason",
-        widget=forms.Textarea(attrs={"rows": 3, "placeholder": "Enter the reason for this action"}),
-        strip=False,
-    )
 
 
 class NurseRegistrationForm(forms.ModelForm):
@@ -203,77 +195,18 @@ class NurseRegistrationForm(forms.ModelForm):
         nurse.photo = self.cleaned_data["selfie"]
 
         employer = self.cleaned_data.get("employer")
-        custom_employer_name = self.cleaned_data.get("custom_employer_name", "").strip()
+        self.pending_employer_name = self.cleaned_data.get(
+            "custom_employer_name", ""
+        ).strip()
 
-        if custom_employer_name:
-            nurse.employer, _ = Employer.objects.get_or_create(
-                name=custom_employer_name,
-                defaults={"type": Employer.Type.HOSPITAL, "lga": ""},
-            )
-        elif employer:
+        if employer:
             nurse.employer = employer
         else:
-            raise ValueError("The registration form must include an employer.")
+            nurse.employer = None
 
         if commit:
             nurse.save()
         return nurse
-
-
-class HRRegistrationForm(forms.Form):
-    email = forms.EmailField(
-        label="Work email",
-        widget=forms.EmailInput(attrs={"placeholder": "name@hospital.org"}),
-    )
-    hospital_name = forms.CharField(
-        label="Hospital / employer name",
-        max_length=255,
-        widget=forms.TextInput(attrs={"placeholder": "e.g. Plateau Specialist Hospital"}),
-    )
-    employer_type = forms.ChoiceField(
-        label="Hospital type",
-        choices=Employer.Type.choices,
-    )
-    custom_employer_name = forms.CharField(
-        label="Employer name (if not listed)",
-        max_length=255,
-        required=False,
-        widget=forms.TextInput(attrs={"placeholder": "e.g. Private Clinic"}),
-        help_text="Leave blank if selecting an existing employer above.",
-    )
-    lga = forms.CharField(
-        label="Local government area",
-        max_length=120,
-        widget=forms.TextInput(attrs={"placeholder": "e.g. Jos North"}),
-    )
-    contact_email = forms.EmailField(
-        label="Hospital contact email",
-        required=False,
-        widget=forms.EmailInput(attrs={"placeholder": "contact@hospital.org"}),
-    )
-    password = forms.CharField(
-        label="Password",
-        strip=False,
-        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
-    )
-
-    def clean_email(self):
-        email = (self.cleaned_data.get("email") or "").strip().lower()
-        if HRRegistrationRequest.objects.filter(email__iexact=email).exists():
-            raise ValidationError("An HR registration already exists for this email.")
-        if get_user_model().objects.filter(email__iexact=email).exists():
-            raise ValidationError("An account already exists for this email.")
-        return email
-
-    def save(self):
-        return HRRegistrationRequest.objects.create(
-            email=self.cleaned_data["email"],
-            hospital_name=self.cleaned_data["hospital_name"].strip(),
-            employer_type=self.cleaned_data["employer_type"],
-            lga=self.cleaned_data["lga"].strip(),
-            contact_email=(self.cleaned_data.get("contact_email") or "").strip(),
-            password=self.cleaned_data["password"],
-        )
 
 
 class RenewalForm(forms.ModelForm):
