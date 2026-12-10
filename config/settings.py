@@ -14,17 +14,30 @@ SECRET_KEY = env("DJANGO_SECRET_KEY", default="")
 DEBUG = env.bool("DJANGO_DEBUG", default=False)
 if not SECRET_KEY:
     raise RuntimeError("DJANGO_SECRET_KEY must be configured before starting Django.")
-ALLOWED_HOSTS = [
-    'plateaunurseregister.pxxlspace.cv',
-    'localhost',
-    '127.0.0.1',
+DEFAULT_HOSTS = [
+    "localhost",
+    "127.0.0.1",
+    "plateaunurseregister.pxxlspace.cv",
 ]
-CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
-FRONTEND_ORIGINS = env.list(
-    "FRONTEND_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173"],
+ALLOWED_HOSTS = sorted(set(DEFAULT_HOSTS + env.list("ALLOWED_HOSTS", default=[])))
+CSRF_TRUSTED_ORIGINS = sorted(
+    set(
+        ["https://plateaunurseregister.pxxlspace.cv"]
+        + env.list("CSRF_TRUSTED_ORIGINS", default=[])
+    )
+)
+FRONTEND_ORIGINS = sorted(
+    set(
+        [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "https://plateaunurseregister.pxxlspace.cv",
+        ]
+        + env.list("FRONTEND_ORIGINS", default=[])
+    )
 )
 RATELIMIT_IP_META_KEY = env("RATELIMIT_IP_META_KEY", default="") or None
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_SSL_REDIRECT = env.bool("SECURE_SSL_REDIRECT", default=not DEBUG)
 SESSION_COOKIE_SECURE = env.bool("SESSION_COOKIE_SECURE", default=not DEBUG)
 CSRF_COOKIE_SECURE = env.bool("CSRF_COOKIE_SECURE", default=not DEBUG)
