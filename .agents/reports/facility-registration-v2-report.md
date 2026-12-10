@@ -29,7 +29,9 @@ Implemented the Facility Registration v2 — a complete replacement of the legac
 | Type check (`python manage.py check`) | ✅ |
 | Migrations (`python manage.py makemigrations --check --dry-run`) | ✅ (0014 applied) |
 | Tests (`FacilityOnboardingAPITests` + staff admin tests) | ✅ 8 tests pass |
-| Frontend build (`pnpm run build`) | ✅ (2136 modules) |
+| Frontend build (`pnpm run build`) | ✅ |
+| Lint (rewritten pages) | ✅ no errors |
+| Browser smoke | ✅ `/facility/register` 4-step wizard, validation, focus; `/admin/backup` restyled, no console errors |
 
 ## Files Changed
 
@@ -42,13 +44,14 @@ Implemented the Facility Registration v2 — a complete replacement of the legac
 | `api/views.py` | UPDATE | 3 endpoints return 410 GONE |
 | `registry/management/commands/prepare_facility_onboarding.py` | REWRITE | Full migration command |
 | `src/apiService.jsx` | UPDATE | Complete facility API wrapper rewrite |
-| `src/pages/FacilityOnboardingWizard.jsx` | REWRITE | Short registration form |
+| `src/pages/FacilityOnboardingWizard.jsx` | REWRITE | 4-step wizard matching nurse registration (draft save, stepper, per-step validation, duplicate claim) |
 | `src/pages/FacilityOnboarding.jsx` | CREATE | Full onboarding page |
 | `src/pages/FacilityDashboard.jsx` | REWRITE | Team management, leave facility |
 | `src/pages/VerifyNotice.jsx` | CREATE | Email verification notice |
 | `src/App.jsx` | UPDATE | Route changes, removed legacy pages |
 | `src/components/admin/AdminLayout.jsx` | UPDATE | Nav: Facilities instead of HR/Hospitals |
 | `src/pages/admin/AdminFacilities.jsx` | CREATE | Admin review with duplicate detection |
+| `src/pages/admin/AdminBackup.jsx` | REWRITE | Replaced unstyled Tailwind classes with pnr design system |
 
 ## Deviations from Plan
 
@@ -57,6 +60,10 @@ Implemented the Facility Registration v2 — a complete replacement of the legac
 2. **Registration wizard uses `hospital_email` + `work_email` fields** — Matches backend serializer changes (removed `address`, `primary_phone`, `registration_number`, `departments` from registration; added `registrant_role`).
 
 3. **Migration command deletes ALL HRRegistrationRequest rows** — Plan specified "discard pending HR requests"; implementation discards all statuses for clean migration.
+
+4. **Facility registration is now a multi-step wizard** — Mirrors `NurseRegister.jsx`: 4 steps (facility details, contact person, account access, review & terms), sessionStorage draft, progress bar, per-step validation, focus management, and inline duplicate-facility claim.
+
+5. **AdminBackup restyled** — Original used Tailwind utility classes but Tailwind is not installed, so it rendered unstyled. Rewritten with `pnr-card`, `pnr-alert`, `pnr-status-badge`, `pnr-mono-label`, and shared `Card`/`Button`.
 
 ## Tests Written
 
