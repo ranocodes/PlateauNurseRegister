@@ -422,6 +422,24 @@ class RegistryAPITests(TestCase):
         self.assertEqual(self.client.get("/api/v1/admin/employers/").status_code, 403)
         self.assertEqual(self.client.get("/api/v1/admin/nurses/export/").status_code, 403)
 
+    def test_admin_nurse_list_handles_record_without_employer(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
+        Nurse.objects.create(
+            full_name="Unattached Nurse",
+            phone="08030000009",
+            email="unattached@example.test",
+            licence_number="LIC-UNATTACHED",
+            licence_expiry=timezone.localdate() + timedelta(days=365),
+            employer=None,
+        )
+        response = self.client.get("/api/v1/admin/nurses/", {"page": 1}, secure=True)
+        self.assertEqual(response.status_code, 200, response.data)
+        row = next(
+            item for item in response.data["results"]
+            if item["full_name"] == "Unattached Nurse"
+        )
+        self.assertIsNone(row["employer"])
+
     def test_renewal_stays_pending_until_reviewer_approves(self):
         old_expiry = self.nurse.licence_expiry
         new_expiry = (timezone.localdate() + timedelta(days=730)).isoformat()
@@ -488,6 +506,26 @@ class RegistryAPITests(TestCase):
         self.assertEqual(login.status_code, 200)
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {login.data['token']}")
         self.assertEqual(self.client.get("/api/v1/me/").data["role"], "nurse")
+
+    def test_nurse_registration_allows_student_without_employer(self):
+        payload = {
+            "full_name": "Student Nurse", "email": "student.nurse@example.test",
+            "phone": "+2348030000003", "nin": "12345678902",
+            "licence_number": "NMCN-STUDENT-1",
+            "licence_expiry": (timezone.localdate() + timedelta(days=500)).isoformat(),
+            "specialty": "General", "cadre": "Student Nurse",
+            "practice_status": "student", "ward": "", "consent": "true",
+            "password": "StrongPass123!",
+        }
+        response = self.client.post(
+            "/api/v1/register/", {**payload, "licence_scan": pdf_upload(), "selfie": image_upload()},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        nurse = Nurse.objects.get(email=payload["email"])
+        self.assertIsNone(nurse.employer)
+        self.assertEqual(nurse.practice_status, Nurse.PracticeStatus.STUDENT)
+        self.assertEqual(response.data["nurse"]["practice_status"], "student")
 
     def test_super_admin_login_returns_super_admin_role(self):
         login = self.client.post("/api/v1/auth/token/", {

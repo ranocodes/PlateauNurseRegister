@@ -105,6 +105,7 @@ class NurseRegistrationForm(forms.ModelForm):
             "cadre",
             "employer",
             "ward",
+            "practice_status",
         )
         widgets = {
             "licence_expiry": forms.DateInput(attrs={"type": "date"}),
@@ -115,6 +116,7 @@ class NurseRegistrationForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         self.fields["employer"].queryset = Employer.objects.all()
         self.fields["employer"].required = False
+        self.fields["practice_status"].required = False
         self.custom_employer_name = self.initial.get("custom_employer_name", "")
         self.duplicate_warning = ""
 
@@ -152,17 +154,22 @@ class NurseRegistrationForm(forms.ModelForm):
 
     def clean(self):
         cleaned_data = super().clean()
-        if not cleaned_data.get("employer") and not (cleaned_data.get("custom_employer_name") or "").strip():
-            self.add_error("employer", "Choose an employer or enter its name.")
         nin = cleaned_data.get("nin")
         licence_number = cleaned_data.get("licence_number")
         duplicate_reasons = []
         employer = cleaned_data.get("employer")
         custom_employer_name = (cleaned_data.get("custom_employer_name") or "").strip()
+        practice_status = (
+            cleaned_data.get("practice_status") or Nurse.PracticeStatus.EMPLOYED
+        )
+        if (
+            practice_status == Nurse.PracticeStatus.EMPLOYED
+            and not employer
+            and not custom_employer_name
+        ):
+            self.add_error("employer", "Choose an employer or enter its name.")
         if employer and not employer.approved:
             self.add_error("employer", "Choose an approved employer or enter its name for review.")
-        if not employer and not custom_employer_name:
-            self.add_error("employer", "Choose an employer or enter its name.")
 
         if nin and Nurse.objects.filter(nin_hash=hash_nin(nin)).exists():
             duplicate_reasons.append("NIN")

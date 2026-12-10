@@ -188,6 +188,11 @@ class Nurse(models.Model):
         SUSPENDED = "suspended", "Suspended"
         REVOKED = "revoked", "Revoked"
 
+    class PracticeStatus(models.TextChoices):
+        EMPLOYED = "employed", "Employed"
+        STUDENT = "student", "Student"
+        UNEMPLOYED = "unemployed", "Unemployed"
+
     nanm_id = models.CharField(max_length=32, unique=True, null=True, blank=True)
     full_name = models.CharField(max_length=255)
     phone = models.CharField(max_length=32)
@@ -208,6 +213,11 @@ class Nurse(models.Model):
         blank=True,
     )
     ward = models.CharField(max_length=120, blank=True)
+    practice_status = models.CharField(
+        max_length=20,
+        choices=PracticeStatus.choices,
+        default=PracticeStatus.EMPLOYED,
+    )
     record_status = models.CharField(
         max_length=24,
         choices=RecordStatus.choices,

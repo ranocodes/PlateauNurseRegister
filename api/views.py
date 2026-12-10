@@ -888,8 +888,10 @@ def _nurse_admin_data(nurse, request):
         ),
         "licence_number": nurse.licence_number, "licence_expiry": nurse.licence_expiry,
         "specialty": nurse.specialty, "cadre": nurse.cadre,
-        "employer_id": nurse.employer_id, "employer": nurse.employer.name,
+        "employer_id": nurse.employer_id,
+        "employer": nurse.employer.name if nurse.employer else None,
         "ward": nurse.ward, "record_status": nurse.record_status,
+        "practice_status": nurse.practice_status,
         "general_comment": nurse.general_comment,
         "status_reason": nurse.general_comment,
         "field_reviews": [

@@ -84,7 +84,7 @@ class NurseProfileSerializer(serializers.ModelSerializer):
             "licence_expiry", "licence_status", "specialty", "cadre", "employer", "ward",
             "employer_id", "record_status", "general_comment", "flagged_fields",
             "employer_confirmed_at", "employment_confirmed", "employment_status",
-            "employer_rejection_reason", "created_at",
+            "practice_status", "employer_rejection_reason", "created_at",
         )
 
     def get_employment_confirmed(self, obj):
