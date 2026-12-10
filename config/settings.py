@@ -26,15 +26,13 @@ CSRF_TRUSTED_ORIGINS = sorted(
         + env.list("CSRF_TRUSTED_ORIGINS", default=[])
     )
 )
-FRONTEND_ORIGINS = sorted(
-    set(
-        [
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "https://plateaunurseregister.pxxlspace.cv",
-        ]
-        + env.list("FRONTEND_ORIGINS", default=[])
-    )
+FRONTEND_ORIGINS = env.list(
+    "FRONTEND_ORIGINS",
+    default=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://plateaunurseregister.pxxlspace.cv",
+    ],
 )
 RATELIMIT_IP_META_KEY = env("RATELIMIT_IP_META_KEY", default="") or None
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
