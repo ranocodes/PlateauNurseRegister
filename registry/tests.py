@@ -230,6 +230,10 @@ class CoreModelTests(RegistryTestBase):
         with patch("registry.services.secrets.randbelow", side_effect=[122, 455]):
             self.assertEqual(_generate_nanm_id(), "PLT-NUR-000456")
 
+    def test_nanm_id_generation_skips_demo_id(self):
+        with patch("registry.services.secrets.randbelow", side_effect=[103, 455]):
+            self.assertEqual(_generate_nanm_id(), "PLT-NUR-000456")
+
     def test_nanm_id_is_unique(self):
         self.create_nurse(
             nanm_id="PLT-NUR-000001",

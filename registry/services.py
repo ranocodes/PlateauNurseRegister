@@ -287,16 +287,22 @@ def reject_employment(actor, nurse_pk, reason):
     return nurse
 
 
+RESERVED_NANM_IDS = frozenset({"PLT-NUR-000104"})
+
+
 def _generate_nanm_id():
     """Return a random unused ``PLT-NUR-{n:06d}`` ID.
 
     IDs are non-sequential so issued registry numbers cannot be guessed from
-    one another. The unique database constraint remains the final guard.
+    one another. Public demo IDs are never issued. The unique database
+    constraint remains the final guard.
     """
     from .models import Nurse
 
     for _ in range(20):
         candidate = f"PLT-NUR-{secrets.randbelow(999_999) + 1:06d}"
+        if candidate in RESERVED_NANM_IDS:
+            continue
         if not Nurse.objects.filter(nanm_id=candidate).exists():
             return candidate
     raise ValidationError("Could not allocate a unique NANNM ID. Try again.")
