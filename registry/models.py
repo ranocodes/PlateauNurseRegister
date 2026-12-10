@@ -19,12 +19,43 @@ class Employer(models.Model):
         OTHER = "other", "Other"
         UNEMPLOYED = "unemployed", "Unemployed"
 
+    class OnboardingStatus(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PENDING_EMAIL_VERIFICATION = "pending_email_verification", "Pending email verification"
+        PENDING_REVIEW = "pending_review", "Pending review"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        CHANGES_REQUESTED = "changes_requested", "Changes requested"
+
     name = models.CharField(max_length=255)
     normalized_name = models.CharField(max_length=255, blank=True, default="", db_index=True)
     type = models.CharField(max_length=32, choices=Type.choices, default=Type.HOSPITAL)
     lga = models.CharField(max_length=120)
     contact_email = models.EmailField(blank=True)
     approved = models.BooleanField(default=False)
+    onboarding_status = models.CharField(
+        max_length=32,
+        choices=OnboardingStatus.choices,
+        default=OnboardingStatus.APPROVED,
+        db_index=True,
+    )
+    primary_contact_name = models.CharField(max_length=255, blank=True)
+    primary_phone = models.CharField(max_length=32, blank=True)
+    address = models.TextField(blank=True)
+    registration_number = models.CharField(max_length=120, blank=True)
+    email_domain = models.CharField(max_length=255, blank=True)
+    email_verified_at = models.DateTimeField(null=True, blank=True)
+    onboarding_completed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="reviewed_facilities",
+        null=True,
+        blank=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True)
+    terms_accepted_at = models.DateTimeField(null=True, blank=True)
     hr_users = models.ManyToManyField(
         settings.AUTH_USER_MODEL,
         blank=True,
@@ -47,6 +78,104 @@ class Employer(models.Model):
     def save(self, *args, **kwargs):
         self.normalized_name = normalize_employer_name(self.name)
         super().save(*args, **kwargs)
+
+
+class FacilityMembership(models.Model):
+    class Role(models.TextChoices):
+        FACILITY_ADMIN = "facility_admin", "Facility admin"
+        HR = "hr", "HR"
+
+    class Status(models.TextChoices):
+        INVITED = "invited", "Invited"
+        ACTIVE = "active", "Active"
+        REVOKED = "revoked", "Revoked"
+
+    facility = models.ForeignKey(Employer, on_delete=models.CASCADE, related_name="memberships")
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="facility_membership",
+    )
+    role = models.CharField(max_length=24, choices=Role.choices, default=Role.HR)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.ACTIVE)
+    job_title = models.CharField(max_length=120, blank=True)
+    left_at = models.DateTimeField(null=True, blank=True)
+    invited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="sent_facility_memberships",
+        null=True,
+        blank=True,
+    )
+    invited_at = models.DateTimeField(auto_now_add=True)
+    accepted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["facility", "role", "user__email"]
+
+    def __str__(self):
+        return f"{self.user} at {self.facility} ({self.role})"
+
+
+class FacilityDepartment(models.Model):
+    class Kind(models.TextChoices):
+        DEPARTMENT = "department", "Department"
+        WARD = "ward", "Ward"
+
+    facility = models.ForeignKey(Employer, on_delete=models.CASCADE, related_name="departments")
+    name = models.CharField(max_length=120)
+    normalized_name = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.DEPARTMENT)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["facility", "name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["facility", "normalized_name"],
+                name="unique_department_per_facility",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.get_kind_display()})"
+
+    def save(self, *args, **kwargs):
+        self.normalized_name = normalize_employer_name(self.name)
+        super().save(*args, **kwargs)
+
+
+class FacilityInvitation(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ACCEPTED = "accepted", "Accepted"
+        REVOKED = "revoked", "Revoked"
+        EXPIRED = "expired", "Expired"
+
+    facility = models.ForeignKey(Employer, on_delete=models.CASCADE, related_name="invitations")
+    email = models.EmailField()
+    role = models.CharField(
+        max_length=24,
+        choices=FacilityMembership.Role.choices,
+        default=FacilityMembership.Role.HR,
+    )
+    token_hash = models.CharField(max_length=64, unique=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="sent_facility_invitations",
+    )
+    expires_at = models.DateTimeField()
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.email} invited to {self.facility}"
 
 
 class Nurse(models.Model):

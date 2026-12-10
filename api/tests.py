@@ -444,33 +444,16 @@ class RegistryAPITests(TestCase):
         self.nurse.refresh_from_db()
         self.assertEqual(self.nurse.licence_expiry.isoformat(), new_expiry)
 
-    def test_hr_registration_approval_creates_invited_portal_account(self):
-        payload = {
-            "email": "hospital.hr@example.test", "hospital_name": "New Hospital",
-            "employer_type": "hospital", "lga": "Jos East", "contact_email": "contact@example.test",
-        }
+    def test_legacy_hr_registration_and_review_endpoints_are_gone(self):
+        payload = {"email": "legacy.hr@example.test", "hospital_name": "Legacy Hospital"}
         response = self.client.post("/api/v1/hr/register/", payload, format="json")
-        self.assertEqual(response.status_code, 201)
-        application = HRRegistrationRequest.objects.get(pk=response.data["id"])
-        self.assertFalse(hasattr(application, "password"))
+        self.assertEqual(response.status_code, 410)
+        self.assertFalse(HRRegistrationRequest.objects.filter(email=payload["email"]).exists())
 
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
-        queue = self.client.get("/api/v1/admin/hr-registrations/")
-        self.assertEqual(queue.status_code, 200)
-        result = self.client.post(f"/api/v1/admin/hr-registrations/{application.pk}/", {"action": "approve"})
-        self.assertEqual(result.status_code, 200, result.data)
-        hr_user = User.objects.get(email=payload["email"])
-        self.assertFalse(hr_user.has_usable_password())
-        self.assertFalse(hr_user.is_staff)
-        self.assertTrue(hr_user.groups.filter(name="HR").exists())
-        hr_user.set_password("StrongPass123!")
-        hr_user.save(update_fields=["password"])
-        login = self.client.post("/api/v1/auth/token/", {
-            "email": payload["email"], "password": "StrongPass123!",
-        }, format="json")
-        self.assertEqual(login.status_code, 200)
-        self.client.credentials(HTTP_AUTHORIZATION=f"Token {login.data['token']}")
-        self.assertEqual(self.client.get("/api/v1/me/").data["role"], "hr")
+        self.assertEqual(self.client.get("/api/v1/admin/hr-registrations/").status_code, 410)
+        review = self.client.post("/api/v1/admin/hr-registrations/1/", {"action": "approve"})
+        self.assertEqual(review.status_code, 410)
 
     def test_admin_dashboard_summary_is_super_admin_only_and_live(self):
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
@@ -543,17 +526,6 @@ class RegistryAPITests(TestCase):
         self.assertEqual(self.nurse.nin_last4, "8901")
         self.assertEqual(self.nurse.get_nin(), "12345678901")
 
-    def test_supervisor_can_review_hr_registration(self):
-        application = HRRegistrationRequest.objects.create(
-            email="reviewed.hr@example.test", hospital_name="Reviewed Hospital",
-            employer_type="hospital", lga="Jos North",
-        )
-        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.reviewer).key}")
-        response = self.client.get("/api/v1/admin/hr-registrations/")
-        self.assertEqual(response.status_code, 200)
-        decision = self.client.post(f"/api/v1/admin/hr-registrations/{application.pk}/", {"action": "approve"})
-        self.assertEqual(decision.status_code, 200, decision.data)
-
     def test_super_admin_can_create_supervisor_but_hr_cannot(self):
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.hr).key}")
         denied = self.client.post("/api/v1/admin/supervisors/", {
@@ -574,6 +546,31 @@ class RegistryAPITests(TestCase):
         self.assertFalse(user.is_active)
         self.assertEqual(self.client.delete(f"/api/v1/admin/supervisors/{user.pk}/").status_code, 204)
 
+    def test_super_admin_manages_super_admin_staff_accounts(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
+        created = self.client.post("/api/v1/admin/supervisors/", {
+            "email": "new.superadmin@example.test", "first_name": "Second", "last_name": "Admin",
+            "password": "LongTemporaryPassword123!", "role": "super_admin",
+        })
+        self.assertEqual(created.status_code, 201, created.data)
+        user = User.objects.get(email="new.superadmin@example.test")
+        self.assertTrue(user.groups.filter(name="Super Admin").exists())
+        self.assertFalse(user.groups.filter(name="Supervisor").exists())
+        self.assertEqual(created.data["role"], "super_admin")
+        listed = self.client.get("/api/v1/admin/supervisors/")
+        self.assertEqual(listed.status_code, 200, listed.data)
+        rows = listed.data.get("results", listed.data) if isinstance(listed.data, dict) else listed.data
+        self.assertTrue(any(row["email"] == user.email for row in rows))
+        edited = self.client.patch(
+            f"/api/v1/admin/supervisors/{user.pk}/", {"first_name": "Renamed"}, format="json"
+        )
+        self.assertEqual(edited.status_code, 200, edited.data)
+        self.assertEqual(edited.data["first_name"], "Renamed")
+        denied = self.client.delete(f"/api/v1/admin/supervisors/{self.admin.pk}/")
+        self.assertEqual(denied.status_code, 400, denied.data)
+        self.assertEqual(self.client.delete(f"/api/v1/admin/supervisors/{user.pk}/").status_code, 204)
+        self.assertFalse(User.objects.filter(email=user.email).exists())
+
     def test_super_admin_can_create_edit_and_delete_nurse_account(self):
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
         payload = {
@@ -593,7 +590,7 @@ class RegistryAPITests(TestCase):
         self.assertEqual(self.client.delete(f"/api/v1/admin/nurses/{nurse.pk}/").status_code, 204)
         self.assertFalse(User.objects.filter(email=payload["email"]).exists())
 
-    def test_super_admin_can_create_edit_and_delete_hospital_hr_account(self):
+    def test_legacy_hospital_hr_account_endpoint_is_gone(self):
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
         payload = {
             "email": "created.hr@example.test", "password": "LongTemporaryPassword123!",
@@ -601,13 +598,178 @@ class RegistryAPITests(TestCase):
             "employer": {"name": "Created Hospital", "lga": "Jos East", "type": "hospital", "approved": True},
         }
         created = self.client.post("/api/v1/admin/hr-users/", payload, format="json")
-        self.assertEqual(created.status_code, 201, created.data)
-        user = User.objects.get(email=payload["email"])
-        self.assertTrue(user.groups.filter(name="HR").exists())
-        self.assertFalse(user.is_staff)
-        edited = self.client.patch(f"/api/v1/admin/hr-users/{user.pk}/", {"is_active": "false"}, format="json")
-        self.assertEqual(edited.status_code, 200, edited.data)
-        user.refresh_from_db()
-        self.assertFalse(user.is_active)
-        self.assertEqual(self.client.delete(f"/api/v1/admin/hr-users/{user.pk}/").status_code, 204)
-        self.assertFalse(User.objects.filter(pk=user.pk).exists())
+        self.assertEqual(created.status_code, 410, created.data)
+        self.assertFalse(User.objects.filter(email=payload["email"]).exists())
+        self.assertEqual(
+            self.client.patch("/api/v1/admin/hr-users/1/", {"is_active": "false"}, format="json").status_code,
+            410,
+        )
+        self.assertEqual(self.client.delete("/api/v1/admin/hr-users/1/").status_code, 410)
+
+
+@override_settings(
+    NIN_ENCRYPTION_KEY=TEST_KEY,
+    RATELIMIT_ENABLE=False,
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+)
+class FacilityOnboardingAPITests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.reviewer_group, _ = Group.objects.get_or_create(name="Supervisor")
+        self.reviewer = User.objects.create_user(
+            username="facility-reviewer", email="facility-reviewer@example.test", password="password"
+        )
+        self.reviewer.groups.add(self.reviewer_group)
+
+    def registration_payload(self, **overrides):
+        payload = {
+            "name": "Plateau Specialist Hospital",
+            "type": "hospital",
+            "lga": "Jos North",
+            "hospital_email": "info@plateauspecialist.test",
+            "registrant_name": "Ada Pam",
+            "registrant_role": "HR Manager",
+            "work_email": "ada@plateauspecialist.test",
+            "password": "strong-pass-123",
+            "terms_accepted": True,
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_registration_creates_pending_facility_and_admin(self):
+        response = self.client.post("/api/v1/facilities/register/", self.registration_payload(), format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        facility = Employer.objects.get(pk=response.data["facility"]["id"])
+        self.assertEqual(facility.onboarding_status, Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION)
+        self.assertFalse(facility.approved)
+        self.assertEqual(facility.departments.count(), 0)
+        self.assertIn("token", response.data)
+        admin = facility.memberships.get(role="facility_admin").user
+        self.assertTrue(admin.groups.filter(name="HR").exists())
+        self.assertFalse(facility.hr_users.filter(pk=admin.pk).exists())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("/facility/verify-email/", mail.outbox[0].body)
+
+    def test_duplicate_registration_returns_claim_target(self):
+        first = self.client.post("/api/v1/facilities/register/", self.registration_payload(), format="json")
+        self.assertEqual(first.status_code, 201)
+        duplicate = self.client.post(
+            "/api/v1/facilities/register/",
+            self.registration_payload(work_email="second@plateauspecialist.test"),
+            format="json",
+        )
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(duplicate.data["code"], "duplicate_facility")
+        self.assertEqual(duplicate.data["facility_id"], first.data["facility"]["id"])
+
+    def test_pending_facility_cannot_access_nurse_data(self):
+        registration = self.client.post("/api/v1/facilities/register/", self.registration_payload(), format="json")
+        token = registration.data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+        response = self.client.get("/api/v1/hr/nurses/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+
+    def test_verify_then_review_approves_and_enables_access(self):
+        registration = self.client.post("/api/v1/facilities/register/", self.registration_payload(), format="json")
+        facility_id = registration.data["facility"]["id"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {registration.data['token']}")
+
+        profile = self.client.patch(
+            "/api/v1/facilities/me/",
+            {
+                "address": "1 Hospital Road, Jos",
+                "primary_phone": "08030000000",
+                "registration_number": "PLT-HOSP-001",
+            },
+            format="json",
+        )
+        self.assertEqual(profile.status_code, 200, profile.data)
+        department = self.client.post(
+            "/api/v1/facilities/me/departments/",
+            {"name": "Nursing", "kind": "department"},
+            format="json",
+        )
+        self.assertEqual(department.status_code, 201, department.data)
+
+        from registry.services import facility_email_token
+
+        token = facility_email_token(Employer.objects.get(pk=facility_id))
+        verify = self.client.post(f"/api/v1/facilities/verify-email/{token}/", {}, format="json")
+        self.assertEqual(verify.status_code, 200)
+        facility = Employer.objects.get(pk=facility_id)
+        self.assertEqual(facility.onboarding_status, Employer.OnboardingStatus.PENDING_REVIEW)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.reviewer).key}")
+        review = self.client.post(
+            f"/api/v1/admin/facilities/{facility_id}/",
+            {"action": "approve"},
+            format="json",
+        )
+        self.assertEqual(review.status_code, 200, review.data)
+        facility.refresh_from_db()
+        self.assertTrue(facility.approved)
+        self.assertEqual(facility.onboarding_status, Employer.OnboardingStatus.APPROVED)
+        self.assertEqual(facility.hr_users.count(), 1)
+
+    def test_reject_requires_reason_and_clears_access(self):
+        registration = self.client.post("/api/v1/facilities/register/", self.registration_payload(), format="json")
+        facility = Employer.objects.get(pk=registration.data["facility"]["id"])
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.reviewer).key}")
+        missing = self.client.post(f"/api/v1/admin/facilities/{facility.pk}/", {"action": "reject"}, format="json")
+        self.assertEqual(missing.status_code, 400)
+        rejected = self.client.post(
+            f"/api/v1/admin/facilities/{facility.pk}/",
+            {"action": "reject", "reason": "Registration number could not be verified."},
+            format="json",
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.data)
+        facility.refresh_from_db()
+        self.assertFalse(facility.approved)
+        self.assertEqual(facility.onboarding_status, Employer.OnboardingStatus.REJECTED)
+        self.assertEqual(facility.hr_users.count(), 0)
+
+    def test_invitation_acceptance_creates_hr_member(self):
+        registration = self.client.post("/api/v1/facilities/register/", self.registration_payload(), format="json")
+        facility = Employer.objects.get(pk=registration.data["facility"]["id"])
+        facility.approved = True
+        facility.onboarding_status = Employer.OnboardingStatus.APPROVED
+        facility.save(update_fields=["approved", "onboarding_status"])
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {registration.data['token']}")
+        invited = self.client.post(
+            "/api/v1/facilities/me/invitations/",
+            {"email": "hr@plateauspecialist.test", "role": "hr"},
+            format="json",
+        )
+        self.assertEqual(invited.status_code, 201, invited.data)
+        import re
+
+        body = mail.outbox[-1].body
+        token = re.search(r"/facility-invite/([^\s]+)", body).group(1)
+        self.client.credentials()
+        accepted = self.client.post(
+            f"/api/v1/facility-invitations/{token}/accept/",
+            {"full_name": "Grace Danjuma", "password": "another-strong-pass"},
+            format="json",
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.data)
+        facility.refresh_from_db()
+        member = facility.memberships.get(user__email="hr@plateauspecialist.test")
+        self.assertEqual(member.status, "active")
+        self.assertTrue(facility.hr_users.filter(pk=member.user_id).exists())
+
+    def test_claim_requires_existing_facility(self):
+        legacy = Employer.objects.create(name="Legacy Clinic", lga="Jos South", approved=True)
+        payload = self.registration_payload(
+            name="Legacy Clinic",
+            type="clinic",
+            lga="Jos South",
+            work_email="claim@legacyclinic.test",
+            hospital_email="info@legacyclinic.test",
+            claim_facility_id=legacy.pk,
+        )
+        response = self.client.post("/api/v1/facilities/claim/", payload, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        legacy.refresh_from_db()
+        self.assertFalse(legacy.approved)
+        self.assertEqual(legacy.onboarding_status, Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION)

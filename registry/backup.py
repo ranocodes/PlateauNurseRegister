@@ -8,7 +8,17 @@ from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 
-from .models import Employer, Flag, HRRegistrationRequest, LicenceDocument, Nurse, Notification
+from .models import (
+    Employer,
+    FacilityDepartment,
+    FacilityInvitation,
+    FacilityMembership,
+    Flag,
+    HRRegistrationRequest,
+    LicenceDocument,
+    Nurse,
+    Notification,
+)
 
 try:
     from auditlog.models import LogEntry
@@ -104,7 +114,27 @@ def _build_payload():
         "users": users,
         "employers": _serialize_queryset(
             Employer.objects.all().order_by("id"),
-            ["id", "name", "type", "lga", "contact_email", "approved", "created_at"],
+            [
+                "id", "name", "normalized_name", "type", "lga", "contact_email",
+                "approved", "onboarding_status", "primary_contact_name",
+                "primary_phone", "address", "registration_number", "email_domain",
+                "email_verified_at", "onboarding_completed_at", "reviewed_by_id",
+                "reviewed_at", "rejection_reason", "terms_accepted_at", "created_at",
+            ],
+        ),
+        "facility_memberships": _serialize_queryset(
+            FacilityMembership.objects.all().order_by("id"),
+            ["id", "facility_id", "user_id", "role", "status", "invited_by_id",
+             "invited_at", "accepted_at"],
+        ),
+        "facility_departments": _serialize_queryset(
+            FacilityDepartment.objects.all().order_by("id"),
+            ["id", "facility_id", "name", "normalized_name", "kind", "is_active", "created_at"],
+        ),
+        "facility_invitations": _serialize_queryset(
+            FacilityInvitation.objects.all().order_by("id"),
+            ["id", "facility_id", "email", "role", "status", "token_hash",
+             "created_by_id", "created_at", "expires_at", "accepted_at"],
         ),
         "employer_hr_assignments": [
             {"employer_id": employer_id, "user_id": user_id}

@@ -175,6 +175,7 @@ CARD_LINK_MAX_AGE = env.int("CARD_LINK_MAX_AGE", default=604800)
 CARD_LINK_SALT = env("CARD_LINK_SALT", default="registry.card")
 
 REST_FRAMEWORK = {
+    "EXCEPTION_HANDLER": "api.exceptions.api_exception_handler",
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework.authentication.TokenAuthentication",
         "rest_framework.authentication.SessionAuthentication",

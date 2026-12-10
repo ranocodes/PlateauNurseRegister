@@ -51,3 +51,4 @@ The platform is now aligned to the business rules defined for the final review s
 - HR users self-register and wait for super-admin approval.
 - Supervisor and Super Admin are the active operational review roles.
 - The Officer role remains only as a compatibility alias and is no longer the active enforcement rule.
+facility-onboarding: SHIPPED – front‑end wizard, API wrappers, admin invitations panel, legacy HR 410 deprecation. Plan archived to .agents/plans/completed/facility-onboarding-proposal-plan.md

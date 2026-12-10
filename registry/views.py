@@ -64,7 +64,7 @@ def hr_registration(request):
 
 
 def approve_hr_registration(request, pk):
-    return _frontend_redirect("/admin/hr-users?tab=review")
+    return _frontend_redirect("/admin/facilities?tab=review")
 
 
 def renew_nurse(request, nurse_pk):

@@ -1,8 +1,24 @@
 from django.urls import path
 
-from . import views
+from . import facility_views, views
 
 urlpatterns = [
+    path("facilities/register/", facility_views.register_facility_view, name="facility_register"),
+    path("facilities/claim/", facility_views.claim_facility_view, name="facility_claim"),
+    path("facilities/verify-email/<str:token>/", facility_views.verify_facility_email_view, name="facility_verify_email"),
+    path("facilities/me/", facility_views.facility_me, name="facility_me"),
+    path("facilities/me/departments/", facility_views.facility_departments, name="facility_departments"),
+    path("facilities/me/departments/<int:pk>/", facility_views.facility_department_detail, name="facility_department_detail"),
+    path("facilities/me/members/", facility_views.facility_members, name="facility_members"),
+    path("facilities/me/members/<int:pk>/", facility_views.facility_member_detail, name="facility_member_detail"),
+    path("facilities/me/members/<int:pk>/update/", facility_views.facility_member_update, name="facility_member_update"),
+    path("facilities/me/ownership/", facility_views.facility_ownership_transfer, name="facility_ownership_transfer"),
+    path("facilities/me/leave/", facility_views.facility_leave, name="facility_leave"),
+    path("facilities/me/invitations/", facility_views.facility_invitations, name="facility_invitations"),
+    path("facilities/me/invitations/<int:pk>/", facility_views.facility_invitation_detail, name="facility_invitation_detail"),
+    path("facility-invitations/<str:token>/accept/", facility_views.accept_facility_invitation_view, name="facility_invitation_accept"),
+    path("admin/facilities/", facility_views.admin_facilities, name="admin_facilities"),
+    path("admin/facilities/<int:pk>/", facility_views.admin_facility_detail, name="admin_facility_detail"),
     path("verify/<str:nanm_id>/", views.verify_nurse, name="verify_nurse"),
     path("verify/<str:nanm_id>/photo/", views.verify_nurse_photo, name="verify_nurse_photo"),
     path("cards/<str:token>/", views.card_detail, name="card_detail"),

@@ -25,7 +25,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from registry.forms import HRRegistrationForm, NurseRegistrationForm
+from registry.forms import NurseRegistrationForm
 from registry.models import Employer, EmployerRequest, HRRegistrationRequest, LicenceDocument, Nurse
 from registry.permissions import (
     HR,
@@ -36,7 +36,7 @@ from registry.permissions import (
     is_super_admin,
     nurses_for_user,
 )
-from registry.services import approve_hr_registration, create_staff_account, merge_employers, reject_hr_registration, request_employer
+from registry.services import create_staff_account, merge_employers, request_employer
 from registry.services import review_employer_request as review_employer_request_service
 from registry.services import confirm_employment as confirm_employment_service
 from registry.services import reject_employment as reject_employment_service
@@ -701,7 +701,10 @@ def admin_dashboard_summary(request):
         "expiring_licences": valid.filter(licence_expiry__lte=warning_date).count(),
         "expired_licences": nurses.filter(record_status=Nurse.RecordStatus.APPROVED, licence_expiry__lt=today).count(),
         "restricted_nurses": nurses.filter(record_status__in=[Nurse.RecordStatus.SUSPENDED, Nurse.RecordStatus.REVOKED]).count(),
-        "pending_hr_registrations": HRRegistrationRequest.objects.filter(status=HRRegistrationRequest.Status.PENDING).count(),
+        "pending_hr_registrations": 0,
+        "pending_facilities": Employer.objects.filter(
+            onboarding_status=Employer.OnboardingStatus.PENDING_REVIEW
+        ).count(),
         "pending_renewals": LicenceDocument.objects.filter(document_type=LicenceDocument.DocumentType.RENEWAL, decision=LicenceDocument.Decision.PENDING).count(),
         "recent_nurses": list(nurses.select_related("employer").values(
             "id", "full_name", "nanm_id", "employer__name", "record_status", "created_at"
@@ -730,11 +733,13 @@ def nurse_card(request):
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def register_hr(request):
-    form = HRRegistrationForm(request.data)
-    if not form.is_valid():
-        raise ValidationError(form.errors)
-    application = form.save()
-    return Response({"id": application.pk, "status": application.status}, status=status.HTTP_201_CREATED)
+    return Response(
+        {
+            "detail": "Legacy HR registration is closed. Use facility onboarding.",
+            "replacement": "/api/v1/facilities/register/",
+        },
+        status=status.HTTP_410_GONE,
+    )
 
 
 @api_view(["GET"])
@@ -743,62 +748,28 @@ def employer_options(request):
     return Response(list(Employer.objects.filter(approved=True).values("id", "name", "type", "lga")))
 
 
-@api_view(["GET"])
+@api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def hr_review_queue(request):
-    if not is_staff_reviewer(request.user):
-        raise PermissionDenied
-    rows = HRRegistrationRequest.objects.filter(
-        status=HRRegistrationRequest.Status.PENDING
-    ).values(
-        "id",
-        "email",
-        "hospital_name",
-        "normalized_name",
-        "employer_type",
-        "lga",
-        "contact_email",
-        "employer_id",
-        "created_at",
+    return Response(
+        {
+            "detail": "Legacy HR review is closed. Review facility onboarding requests instead.",
+            "replacement": "/api/v1/admin/facilities/",
+        },
+        status=status.HTTP_410_GONE,
     )
-    return Response(list(rows))
 
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def review_hr_registration(request, pk):
-    if not is_staff_reviewer(request.user):
-        raise PermissionDenied
-    application = HRRegistrationRequest.objects.filter(pk=pk).first()
-    if not application:
-        raise NotFound("Registration not found.")
-    action = request.data.get("action")
-    if action not in {"approve", "reject"}:
-        raise ValidationError({"action": "Choose approve or reject."})
-    try:
-        if action == "approve":
-            employer_pk = request.data.get("employer_id")
-            application = approve_hr_registration(
-                request.user,
-                application.pk,
-                employer_pk=employer_pk or None,
-                lga=request.data.get("lga") or "",
-                employer_type=request.data.get("employer_type") or "",
-                notes=request.data.get("notes") or "",
-            )
-        else:
-            reason = (request.data.get("reason") or "").strip()
-            if not reason:
-                raise ValidationError({"reason": "A reason is required."})
-            application = reject_hr_registration(
-                request.user,
-                application.pk,
-                reason,
-                notes=request.data.get("notes") or "",
-            )
-    except DjangoValidationError as exc:
-        raise ValidationError(exc.messages) from exc
-    return Response({"id": application.pk, "status": application.status})
+    return Response(
+        {
+            "detail": "Legacy HR review is closed. Review facility onboarding requests instead.",
+            "replacement": f"/api/v1/admin/facilities/",
+        },
+        status=status.HTTP_410_GONE,
+    )
 
 
 @api_view(["GET"])
@@ -1355,51 +1326,13 @@ def _csv_safe_value(value):
 @api_view(["GET", "POST", "PATCH"])
 @permission_classes([IsAuthenticated])
 def admin_employers(request, pk=None):
-    _require_super_admin(request.user)
-    if request.method == "GET":
-        rows = Employer.objects.annotate(nurses_count=Count("nurses")).order_by(
-            "name", "pk"
-        )
-        search = (request.query_params.get("search") or "").strip()
-        if search:
-            rows = rows.filter(
-                Q(name__icontains=search)
-                | Q(lga__icontains=search)
-                | Q(type__icontains=search)
-            )
-        if pk:
-            employer = rows.filter(pk=pk).first()
-            if not employer:
-                raise NotFound("Employer not found.")
-            return Response(AdminEmployerSerializer(employer).data)
-        return Response(AdminEmployerSerializer(rows, many=True).data)
-
-    if request.method == "POST":
-        serializer = AdminEmployerSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        employer = serializer.save()
-        employer = Employer.objects.annotate(nurses_count=Count("nurses")).get(
-            pk=employer.pk
-        )
-        return Response(
-            AdminEmployerSerializer(employer).data,
-            status=status.HTTP_201_CREATED,
-        )
-
-    employer = Employer.objects.filter(pk=pk).first()
-    if not employer:
-        raise NotFound("Employer not found.")
-    serializer = AdminEmployerSerializer(
-        employer,
-        data=request.data,
-        partial=True,
+    return Response(
+        {
+            "detail": "Legacy hospital management is closed. Use facility onboarding management.",
+            "replacement": "/api/v1/admin/facilities/",
+        },
+        status=status.HTTP_410_GONE,
     )
-    serializer.is_valid(raise_exception=True)
-    employer = serializer.save()
-    employer = Employer.objects.annotate(nurses_count=Count("nurses")).get(
-        pk=employer.pk
-    )
-    return Response(AdminEmployerSerializer(employer).data)
 
 
 @api_view(["GET"])
@@ -1509,133 +1442,78 @@ def admin_audit_logs(request):
 @api_view(["GET", "POST", "PATCH", "DELETE"])
 @permission_classes([IsAuthenticated])
 def admin_hr_users(request, pk=None):
-    _require_super_admin(request.user)
-    hr_group, _ = Group.objects.get_or_create(name=HR)
-    users = User.objects.filter(groups=hr_group).prefetch_related("employers")
-    search = (request.query_params.get("search") or "").strip()
-    if search:
-        from django.db.models import Q
-        users = users.filter(Q(email__icontains=search) | Q(employers__name__icontains=search) |
-                             Q(first_name__icontains=search) | Q(last_name__icontains=search)).distinct()
-    if request.method == "GET":
-        return Response([{
-            "id": user.pk, "email": user.email, "first_name": user.first_name,
-            "last_name": user.last_name, "is_active": user.is_active,
-            "employers": list(user.employers.values("id", "name", "type", "lga", "contact_email", "approved")),
-        } for user in users])
-    if request.method == "POST":
-        email = serializers.EmailField().run_validation(request.data.get("email", ""))
-        employer_data = request.data.get("employer") or {}
-        if not employer_data.get("id") and (
-            not employer_data.get("name") or not employer_data.get("lga")
-        ):
-            raise ValidationError({"employer": "Hospital name and LGA are required."})
-        try:
-            with transaction.atomic():
-                if employer_data.get("id"):
-                    employer_ids = [employer_data["id"]]
-                else:
-                    employer = Employer.objects.create(
-                        name=employer_data["name"].strip(),
-                        type=employer_data.get("type", Employer.Type.HOSPITAL),
-                        lga=employer_data["lga"].strip(),
-                        contact_email=employer_data.get("contact_email", ""),
-                        approved=employer_data.get("approved", True),
-                    )
-                    employer_ids = [employer.pk]
-                user = create_staff_account(
-                    request.user,
-                    email,
-                    "hr",
-                    employer_ids=employer_ids,
-                    password=request.data.get("password") or None,
-                )
-                first_name = (request.data.get("first_name") or "").strip()
-                last_name = (request.data.get("last_name") or "").strip()
-                if first_name or last_name:
-                    user.first_name = first_name
-                    user.last_name = last_name
-                    user.save(update_fields=["first_name", "last_name"])
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.messages) from exc
-        return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
-                         "last_name": user.last_name, "is_active": user.is_active,
-                         "employers": list(user.employers.values("id", "name", "type", "lga", "contact_email", "approved"))},
-                        status=status.HTTP_201_CREATED)
-    user = users.filter(pk=pk or request.data.get("id")).first()
-    if not user:
-        raise NotFound("Hospital HR account not found.")
-    if request.method == "DELETE":
-        _log_admin_event(
-            request.user,
-            "staff_account_change",
-            f"Removed HR access for {user.email}.",
-            target=user,
-        )
-        with transaction.atomic():
-            user.employers.remove(*user.employers.all())
-            user.groups.remove(hr_group)
-            if not user.groups.exists() and not user.is_superuser:
-                user.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
-    if "email" in request.data:
-        email = serializers.EmailField().run_validation(request.data["email"])
-        if User.objects.exclude(pk=user.pk).filter(email__iexact=email).exists():
-            raise ValidationError({"email": "Another account already uses this email."})
-        if User.objects.exclude(pk=user.pk).filter(username__iexact=email).exists():
-            raise ValidationError({"email": "Another account already uses this email as its username."})
-        user.username = email
-    for field in ("email", "first_name", "last_name", "is_active"):
-        if field in request.data:
-            value = request.data.get(field)
-            setattr(user, field, _as_bool(value) if field == "is_active" else value)
-    if request.data.get("password"):
-        if len(request.data["password"]) < 12:
-            raise ValidationError({"password": "Use a temporary password with at least 12 characters."})
-        user.set_password(request.data["password"])
-    user.save()
-    _log_admin_event(
-        request.user,
-        "staff_account_change",
-        f"Updated HR account {user.email}.",
-        target=user,
+    return Response(
+        {
+            "detail": "Legacy HR user management is closed. Use facility team management.",
+            "replacement": "/api/v1/admin/facilities/",
+        },
+        status=status.HTTP_410_GONE,
     )
-    employer_data = request.data.get("employer")
-    if employer_data:
-        employer = user.employers.first()
-        if not employer:
-            raise ValidationError({"employer": "This HR account is not attached to an employer."})
-        for field in ("name", "type", "lga", "contact_email", "approved"):
-            if field in employer_data:
-                setattr(employer, field, employer_data[field])
-        employer.save()
-    return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
-                     "last_name": user.last_name, "is_active": user.is_active,
-                     "employers": list(user.employers.values("id", "name", "type", "lga", "contact_email", "approved"))})
+
+
+def _managed_staff_roles(user):
+    names = set(user.groups.values_list("name", flat=True))
+    roles = []
+    if SUPERVISOR in names:
+        roles.append("supervisor")
+    if SUPER_ADMIN in names:
+        roles.append("super_admin")
+    return roles
+
+
+def _managed_staff_role(user):
+    roles = _managed_staff_roles(user)
+    if "super_admin" in roles:
+        return "super_admin"
+    if "supervisor" in roles:
+        return "supervisor"
+    return ""
+
+
+def _staff_payload(user):
+    return {
+        "id": user.pk,
+        "email": user.email,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "is_active": user.is_active,
+        "role": _managed_staff_role(user),
+    }
 
 
 @api_view(["GET", "POST", "PATCH", "DELETE"])
 @permission_classes([IsAuthenticated])
 def admin_supervisors(request, pk=None):
     _require_super_admin(request.user)
-    group, _ = Group.objects.get_or_create(name=SUPERVISOR)
+    supervisor_group, _ = Group.objects.get_or_create(name=SUPERVISOR)
+    super_admin_group, _ = Group.objects.get_or_create(name=SUPER_ADMIN)
+    managed_groups = (supervisor_group, super_admin_group)
+    users = User.objects.filter(groups__in=managed_groups).distinct()
+
     if request.method == "GET":
-        users = User.objects.filter(groups=group)
         if pk:
             users = users.filter(pk=pk)
-        return Response(list(users.values("id", "email", "first_name", "last_name", "is_active")))
+        return Response([_staff_payload(user) for user in users.order_by("email")])
+
     if request.method in {"PATCH", "DELETE"}:
-        user = User.objects.filter(groups=group, pk=pk).first()
+        user = users.filter(pk=pk).first()
         if not user:
-            raise NotFound("Supervisor account not found.")
+            raise NotFound("Staff account not found.")
+        role = _managed_staff_role(user)
         if request.method == "DELETE":
+            if user == request.user:
+                raise ValidationError({"detail": "You cannot remove your own staff access."})
+            if role == "super_admin" and not user.is_superuser:
+                remaining = User.objects.filter(groups=super_admin_group, is_active=True).exclude(pk=user.pk).count()
+                if remaining == 0:
+                    raise ValidationError({"detail": "At least one active super admin must remain."})
             _log_admin_event(
                 request.user,
                 "staff_account_change",
-                f"Removed supervisor access for {user.email}.",
+                f"Removed {role or 'staff'} access for {user.email}.",
                 target=user,
             )
-            user.groups.remove(group)
+            user.groups.remove(*managed_groups)
             if not user.groups.exists() and not user.is_superuser:
                 user.delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
@@ -1656,11 +1534,14 @@ def admin_supervisors(request, pk=None):
         _log_admin_event(
             request.user,
             "staff_account_change",
-            f"Updated supervisor account {user.email}.",
+            f"Updated {role or 'staff'} account {user.email}.",
             target=user,
         )
-        return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
-                         "last_name": user.last_name, "is_active": user.is_active})
+        return Response(_staff_payload(user))
+
+    role = str(request.data.get("role") or "supervisor").strip().lower()
+    if role not in {"supervisor", "super_admin"}:
+        raise ValidationError({"role": "Choose supervisor or super_admin."})
     email = (request.data.get("email") or "").strip().lower()
     password = request.data.get("password") or ""
     if not email or "@" not in email:
@@ -1672,15 +1553,14 @@ def admin_supervisors(request, pk=None):
     user = User.objects.create_user(username=email, email=email, password=password,
                                     first_name=(request.data.get("first_name") or "").strip(),
                                     last_name=(request.data.get("last_name") or "").strip(), is_staff=True)
-    user.groups.add(group)
+    user.groups.add(super_admin_group if role == "super_admin" else supervisor_group)
     _log_admin_event(
         request.user,
         "staff_account_change",
-        f"Created supervisor account {user.email}.",
+        f"Created {role} account {user.email}.",
         target=user,
     )
-    return Response({"id": user.pk, "email": user.email, "first_name": user.first_name,
-                     "last_name": user.last_name, "is_active": user.is_active}, status=status.HTTP_201_CREATED)
+    return Response(_staff_payload(user), status=status.HTTP_201_CREATED)
 
 
 @api_view(["POST"])

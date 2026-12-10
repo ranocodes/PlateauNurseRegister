@@ -798,3 +798,639 @@ def create_staff_account(actor, email, role, employer_ids=None, password=None):
         )
 
     return user
+
+
+class DuplicateFacility(ValidationError):
+    """Raised when a facility name/LGA pair already exists."""
+
+    def __init__(self, message, facility_id=None):
+        super().__init__(message)
+        self.facility_id = facility_id
+
+
+def _hash_facility_token(token):
+    import hashlib
+
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def facility_email_token(facility):
+    from django.core import signing
+
+    return signing.dumps({"facility_id": facility.pk}, salt="facility-email-verify")
+
+
+def _send_facility_email(subject, lines, recipients):
+    _send_email_safe(subject, "\n".join(lines), recipients)
+
+
+def _facility_frontend_url(path):
+    from django.conf import settings
+
+    origins = getattr(settings, "FRONTEND_ORIGINS", None) or ["http://localhost:5173"]
+    return f"{origins[0].rstrip('/')}{path}"
+
+
+def _facility_is_complete(facility):
+    from .models import FacilityDepartment
+
+    return bool(
+        facility.name
+        and facility.type
+        and facility.lga
+        and facility.contact_email
+        and facility.address
+        and facility.primary_phone
+        and facility.registration_number
+        and facility.primary_contact_name
+        and FacilityDepartment.objects.filter(facility=facility, is_active=True).exists()
+    )
+
+
+def _refresh_facility_onboarding_status(facility, save=True):
+    from .models import Employer
+
+    if facility.onboarding_status in {
+        Employer.OnboardingStatus.APPROVED,
+        Employer.OnboardingStatus.REJECTED,
+    }:
+        return facility
+    if not _facility_is_complete(facility):
+        return facility
+    if facility.email_verified_at:
+        if facility.onboarding_status not in {
+            Employer.OnboardingStatus.PENDING_REVIEW,
+            Employer.OnboardingStatus.CHANGES_REQUESTED,
+        }:
+            facility.onboarding_status = Employer.OnboardingStatus.PENDING_REVIEW
+            facility.onboarding_completed_at = timezone.now()
+            if save:
+                facility.save(update_fields=["onboarding_status", "onboarding_completed_at", "normalized_name"])
+    elif facility.onboarding_status == Employer.OnboardingStatus.DRAFT:
+        facility.onboarding_status = Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION
+        if save:
+            facility.save(update_fields=["onboarding_status", "normalized_name"])
+    return facility
+
+
+def register_facility(
+    *,
+    name,
+    facility_type,
+    lga,
+    contact_email,
+    primary_contact_name="",
+    registration_number="",
+    registrant_role="",
+    email,
+    password,
+    terms_accepted=False,
+    claim_facility_id=None,
+):
+    """Register a facility and its first facility-admin user."""
+    from django.contrib.auth import get_user_model
+    from django.contrib.auth.models import Group
+
+    from .models import Employer, FacilityMembership
+
+    name = (name or "").strip()
+    lga = (lga or "").strip()
+    email = (email or "").strip().lower()
+    primary_contact_name = (primary_contact_name or "").strip()
+    registrant_role = (registrant_role or "").strip()
+
+    if not name:
+        raise ValidationError("Enter the facility name.")
+    if not lga:
+        raise ValidationError("Enter the facility LGA.")
+    if not contact_email:
+        raise ValidationError("Enter the facility contact email.")
+    if not primary_contact_name:
+        raise ValidationError("Enter the registrant name.")
+    if not email:
+        raise ValidationError("Enter your work email.")
+    if len(password or "") < 8:
+        raise ValidationError("Use a password with at least 8 characters.")
+    if not terms_accepted:
+        raise ValidationError("Accept the terms to continue.")
+
+    normalized = __import__("registry.models", fromlist=["normalize_employer_name"]).normalize_employer_name(name)
+    existing = Employer.objects.filter(lga=lga, normalized_name=normalized).first()
+    if existing and not claim_facility_id:
+        raise DuplicateFacility(
+            "A facility with this name already exists in this LGA. Submit a claim for review.",
+            facility_id=existing.pk,
+        )
+
+    User = get_user_model()
+    if User.objects.filter(email__iexact=email).exists():
+        raise ValidationError("An account already exists for this email.")
+
+    with transaction.atomic():
+        if claim_facility_id:
+            facility = Employer.objects.select_for_update().filter(pk=claim_facility_id).first()
+            if facility is None:
+                raise ValidationError("The facility to claim was not found.")
+            if facility.memberships.filter(status=FacilityMembership.Status.ACTIVE).exists():
+                raise ValidationError("This facility already has an active team. Contact the registry.")
+            facility.hr_users.clear()
+            facility.name = name
+            facility.type = facility_type or facility.type
+            facility.lga = lga
+            facility.contact_email = contact_email
+            facility.primary_contact_name = primary_contact_name
+            facility.registration_number = registration_number.strip()
+            facility.email_verified_at = None
+            facility.reviewed_by = None
+            facility.reviewed_at = None
+            facility.rejection_reason = ""
+            facility.approved = False
+            facility.onboarding_status = Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION
+            facility.save()
+        else:
+            facility = Employer.objects.create(
+                name=name,
+                type=facility_type or Employer.Type.HOSPITAL,
+                lga=lga,
+                contact_email=contact_email,
+                primary_contact_name=primary_contact_name,
+                registration_number=registration_number.strip(),
+                email_domain=email.rsplit("@", 1)[-1] if "@" in email else "",
+                terms_accepted_at=timezone.now(),
+                approved=False,
+                onboarding_status=Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION,
+            )
+
+        user = User.objects.create_user(
+            username=_unique_username(email),
+            email=email,
+            password=password,
+            first_name=primary_contact_name.split(" ")[0][:150],
+            last_name=" ".join(primary_contact_name.split(" ")[1:])[:150],
+        )
+        hr_group, _ = Group.objects.get_or_create(name="HR")
+        user.groups.add(hr_group)
+        FacilityMembership.objects.create(
+            facility=facility,
+            user=user,
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+            status=FacilityMembership.Status.ACTIVE,
+            job_title=registrant_role,
+            accepted_at=timezone.now(),
+        )
+        _refresh_facility_onboarding_status(facility)
+
+        token = facility_email_token(facility)
+        verify_url = _facility_frontend_url(f"/facility/verify-email/{token}")
+        _send_facility_email(
+            "Verify your facility email",
+            [
+                "Hello,",
+                "",
+                f"Confirm your work email for {facility.name} using this link:",
+                verify_url,
+                "",
+                "After verification, the NANNM Plateau registry will review the facility.",
+            ],
+            [email],
+        )
+        _audit(facility, user, "facility_registered", detail=f"Facility registered by {email}.")
+
+    return facility, user
+
+
+def verify_facility_email(token):
+    from django.core import signing
+
+    from .models import Employer
+
+    try:
+        payload = signing.loads(token, salt="facility-email-verify", max_age=60 * 60 * 24 * 7)
+        facility = Employer.objects.select_for_update().get(pk=payload["facility_id"])
+    except (signing.BadSignature, KeyError, Employer.DoesNotExist, TypeError, ValueError) as exc:
+        raise ValidationError("This verification link is invalid or has expired.") from exc
+
+    with transaction.atomic():
+        if facility.email_verified_at is None:
+            facility.email_verified_at = timezone.now()
+            facility.save(update_fields=["email_verified_at", "normalized_name"])
+            _refresh_facility_onboarding_status(facility)
+            _audit(facility, None, "facility_email_verified")
+    return facility
+
+
+def require_facility_admin(user):
+    from .models import FacilityMembership
+
+    membership = (
+        FacilityMembership.objects.select_related("facility")
+        .filter(
+            user=user,
+            status=FacilityMembership.Status.ACTIVE,
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+        )
+        .first()
+    )
+    if membership is None:
+        raise PermissionDenied("Only facility admins may manage facility onboarding.")
+    return membership
+
+
+def update_facility_profile(actor, payload):
+    from .models import Employer
+
+    membership = require_facility_admin(actor)
+    facility = membership.facility
+    if facility.onboarding_status in {
+        Employer.OnboardingStatus.APPROVED,
+        Employer.OnboardingStatus.REJECTED,
+    }:
+        raise ValidationError("Approved or rejected facilities cannot be edited here. Contact the registry.")
+
+    with transaction.atomic():
+        for field in (
+            "name", "type", "lga", "address", "contact_email", "primary_phone",
+            "primary_contact_name", "registration_number",
+        ):
+            if field in payload:
+                value = payload[field]
+                setattr(facility, field, value.strip() if isinstance(value, str) else value)
+        if facility.onboarding_status == Employer.OnboardingStatus.CHANGES_REQUESTED:
+            facility.onboarding_status = Employer.OnboardingStatus.PENDING_REVIEW
+            facility.rejection_reason = ""
+        facility.save()
+        _refresh_facility_onboarding_status(facility)
+        _audit(facility, actor, "facility_profile_updated")
+    return facility
+
+
+def save_facility_department(actor, department=None, payload=None):
+    from .models import FacilityDepartment
+
+    membership = require_facility_admin(actor)
+    facility = membership.facility
+    payload = payload or {}
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise ValidationError("Enter a department or ward name.")
+    with transaction.atomic():
+        if department is None:
+            department = FacilityDepartment(facility=facility)
+        department.name = name
+        department.kind = payload.get("kind") or FacilityDepartment.Kind.DEPARTMENT
+        if "is_active" in payload:
+            department.is_active = bool(payload["is_active"])
+        department.save()
+        _refresh_facility_onboarding_status(facility)
+    return department
+
+
+def delete_facility_department(actor, department):
+    membership = require_facility_admin(actor)
+    if department.facility_id != membership.facility_id:
+        raise PermissionDenied("This department does not belong to your facility.")
+    department.delete()
+    _refresh_facility_onboarding_status(membership.facility)
+    return membership.facility
+
+
+def invite_facility_member(actor, email):
+    from .models import FacilityInvitation, FacilityMembership
+
+    membership = require_facility_admin(actor)
+    facility = membership.facility
+    email = (email or "").strip().lower()
+    if not email:
+        raise ValidationError("Enter an email address to invite.")
+    if facility.memberships.filter(user__email__iexact=email, status=FacilityMembership.Status.ACTIVE).exists():
+        raise ValidationError("This person is already on the facility team.")
+    if facility.invitations.filter(
+        email__iexact=email,
+        status=FacilityInvitation.Status.PENDING,
+        expires_at__gt=timezone.now(),
+    ).exists():
+        raise ValidationError("An invitation is already pending for this email.")
+
+    raw_token = secrets.token_urlsafe(32)
+    invitation = FacilityInvitation.objects.create(
+        facility=facility,
+        email=email,
+        role=FacilityMembership.Role.HR,
+        token_hash=_hash_facility_token(raw_token),
+        created_by=actor,
+        expires_at=timezone.now() + timezone.timedelta(days=7),
+    )
+    accept_url = _facility_frontend_url(f"/facility-invite/{raw_token}")
+    _send_facility_email(
+        f"Join {facility.name} on the Plateau nurse registry",
+        [
+            "Hello,",
+            "",
+            f"You have been invited to join {facility.name} as {invitation.get_role_display()}.",
+            f"Accept the invitation and set your password: {accept_url}",
+            "",
+            "This invitation expires in seven days.",
+        ],
+        [email],
+    )
+    _audit(facility, actor, "facility_invitation_sent", detail=email)
+    return invitation
+
+
+def revoke_facility_invitation(actor, invitation):
+    from .models import FacilityInvitation
+
+    membership = require_facility_admin(actor)
+    if invitation.facility_id != membership.facility_id:
+        raise PermissionDenied("This invitation does not belong to your facility.")
+    invitation.status = FacilityInvitation.Status.REVOKED
+    invitation.save(update_fields=["status"])
+    return invitation
+
+
+def remove_facility_member(actor, member):
+    from .models import FacilityMembership, Nurse
+
+    membership = require_facility_admin(actor)
+    if member.facility_id != membership.facility_id:
+        raise PermissionDenied("This member does not belong to your facility.")
+    if member.pk == membership.pk:
+        if membership.facility.memberships.filter(
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+            status=FacilityMembership.Status.ACTIVE,
+        ).count() <= 1:
+            raise ValidationError("A facility must keep at least one active facility admin.")
+    with transaction.atomic():
+        member.status = FacilityMembership.Status.REVOKED
+        member.left_at = timezone.now()
+        member.save(update_fields=["status", "left_at"])
+        member.facility.hr_users.remove(member.user)
+        # Reassign pending employment confirmations
+        Nurse.objects.filter(
+            employer=member.facility,
+            employer_confirmed_at__isnull=True,
+            employer_rejected_at__isnull=True,
+            employer_confirmed_by=member.user,
+        ).update(employer_confirmed_by=None)
+        Nurse.objects.filter(
+            employer=member.facility,
+            employer_rejected_by=member.user,
+        ).update(employer_rejected_by=None, employer_rejection_reason="")
+        _audit(member.facility, actor, "facility_member_removed", detail=member.user.email)
+    return member
+
+
+def accept_facility_invitation(token, full_name, password):
+    from django.contrib.auth import get_user_model
+    from django.contrib.auth.models import Group
+
+    from .models import FacilityInvitation, FacilityMembership
+
+    token_hash = _hash_facility_token(token or "")
+    with transaction.atomic():
+        invitation = (
+            FacilityInvitation.objects.select_for_update()
+            .select_related("facility")
+            .filter(token_hash=token_hash)
+            .first()
+        )
+        if invitation is None:
+            raise ValidationError("This invitation link is invalid.")
+        if invitation.status != FacilityInvitation.Status.PENDING:
+            raise ValidationError("This invitation has already been used or revoked.")
+        if invitation.expires_at < timezone.now():
+            invitation.status = FacilityInvitation.Status.EXPIRED
+            invitation.save(update_fields=["status"])
+            raise ValidationError("This invitation has expired. Ask your facility admin for a new one.")
+        full_name = (full_name or "").strip()
+        if not full_name:
+            raise ValidationError("Enter your full name.")
+        if len(password or "") < 8:
+            raise ValidationError("Use a password with at least 8 characters.")
+
+        User = get_user_model()
+        if User.objects.filter(email__iexact=invitation.email).exists():
+            raise ValidationError("An account already exists for this email. Sign in instead.")
+
+        user = User.objects.create_user(
+            username=_unique_username(invitation.email),
+            email=invitation.email,
+            password=password,
+            first_name=full_name.split(" ")[0][:150],
+            last_name=" ".join(full_name.split(" ")[1:])[:150],
+        )
+        group, _ = Group.objects.get_or_create(name="HR")
+        user.groups.add(group)
+        FacilityMembership.objects.create(
+            facility=invitation.facility,
+            user=user,
+            role=invitation.role,
+            status=FacilityMembership.Status.ACTIVE,
+            invited_by=invitation.created_by,
+            accepted_at=timezone.now(),
+        )
+        if invitation.facility.approved:
+            invitation.facility.hr_users.add(user)
+        invitation.status = FacilityInvitation.Status.ACCEPTED
+        invitation.accepted_at = timezone.now()
+        invitation.save(update_fields=["status", "accepted_at"])
+        _audit(invitation.facility, user, "facility_invitation_accepted", detail=invitation.email)
+
+    return user
+
+
+def _sync_facility_members(facility):
+    from .models import FacilityMembership
+
+    if not facility.approved:
+        facility.hr_users.clear()
+        return
+    users = [
+        membership.user
+        for membership in facility.memberships.select_related("user").filter(
+            status=FacilityMembership.Status.ACTIVE
+        )
+    ]
+    facility.hr_users.set(users)
+
+
+def approve_facility(actor, facility, notes=""):
+    from .models import Employer, FacilityMembership
+
+    if not (is_staff_reviewer(actor) or actor.is_superuser):
+        raise PermissionDenied("Only supervisors or super admins may approve facilities.")
+    with transaction.atomic():
+        facility = Employer.objects.select_for_update().get(pk=facility.pk)
+        if facility.onboarding_status == Employer.OnboardingStatus.APPROVED:
+            return facility
+        if not facility.email_verified_at:
+            raise ValidationError("The facility work email must be verified before approval.")
+        facility.approved = True
+        facility.onboarding_status = Employer.OnboardingStatus.APPROVED
+        facility.reviewed_by = actor
+        facility.reviewed_at = timezone.now()
+        facility.rejection_reason = ""
+        facility.save(update_fields=[
+            "approved", "onboarding_status", "reviewed_by", "reviewed_at",
+            "rejection_reason", "normalized_name",
+        ])
+        _sync_facility_members(facility)
+        admins = facility.memberships.filter(
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+            status=FacilityMembership.Status.ACTIVE,
+        ).values_list("user__email", flat=True)
+        _audit(facility, actor, "facility_approved", detail=notes)
+    _send_facility_email(
+        f"{facility.name} has been approved",
+        [
+            "Hello,",
+            "",
+            f"{facility.name} is now approved. Facility admins can invite HR team members and access nurse data.",
+        ],
+        list(admins),
+    )
+    return facility
+
+
+def reject_facility(actor, facility, reason):
+    from .models import Employer
+
+    if not (is_staff_reviewer(actor) or actor.is_superuser):
+        raise PermissionDenied("Only supervisors or super admins may reject facilities.")
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValidationError("A reason is required to reject a facility.")
+    with transaction.atomic():
+        facility = Employer.objects.select_for_update().get(pk=facility.pk)
+        facility.approved = False
+        facility.onboarding_status = Employer.OnboardingStatus.REJECTED
+        facility.reviewed_by = actor
+        facility.reviewed_at = timezone.now()
+        facility.rejection_reason = reason
+        facility.save(update_fields=[
+            "approved", "onboarding_status", "reviewed_by", "reviewed_at",
+            "rejection_reason", "normalized_name",
+        ])
+        facility.hr_users.clear()
+        _audit(facility, actor, "facility_rejected", detail=reason)
+    return facility
+
+
+def request_facility_changes(actor, facility, reason):
+    from .models import Employer
+
+    if not (is_staff_reviewer(actor) or actor.is_superuser):
+        raise PermissionDenied("Only supervisors or super admins may request changes.")
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValidationError("A reason is required to request changes.")
+    with transaction.atomic():
+        facility = Employer.objects.select_for_update().get(pk=facility.pk)
+        facility.approved = False
+        facility.onboarding_status = Employer.OnboardingStatus.CHANGES_REQUESTED
+        facility.reviewed_by = actor
+        facility.reviewed_at = timezone.now()
+        facility.rejection_reason = reason
+        facility.save(update_fields=[
+            "approved", "onboarding_status", "reviewed_by", "reviewed_at",
+            "rejection_reason", "normalized_name",
+        ])
+        facility.hr_users.clear()
+        _audit(facility, actor, "facility_changes_requested", detail=reason)
+    return facility
+
+
+def transfer_facility_ownership(actor, target_user):
+    """Transfer facility admin ownership to another user atomically."""
+    from .models import FacilityMembership
+
+    membership = require_facility_admin(actor)
+    facility = membership.facility
+
+    target_membership = FacilityMembership.objects.filter(
+        facility=facility,
+        user=target_user,
+        status=FacilityMembership.Status.ACTIVE,
+    ).first()
+    if not target_membership:
+        raise ValidationError("Target user is not an active member of this facility.")
+
+    if target_membership.pk == membership.pk:
+        raise ValidationError("You are already the facility admin.")
+
+    with transaction.atomic():
+        membership.role = FacilityMembership.Role.HR
+        membership.save(update_fields=["role"])
+        target_membership.role = FacilityMembership.Role.FACILITY_ADMIN
+        target_membership.save(update_fields=["role"])
+        _audit(
+            facility,
+            actor,
+            "facility_ownership_transferred",
+            detail=f"Transferred from {actor.email} to {target_user.email}",
+        )
+    return facility
+
+
+def leave_facility(actor):
+    """Allow a facility member to leave, blocking if they are the sole admin."""
+    from .models import FacilityMembership, Nurse
+
+    membership = FacilityMembership.objects.select_related("facility").filter(
+        user=actor,
+        status=FacilityMembership.Status.ACTIVE,
+    ).first()
+    if not membership:
+        raise ValidationError("You are not a member of any facility.")
+
+    facility = membership.facility
+    is_admin = membership.role == FacilityMembership.Role.FACILITY_ADMIN
+
+    if is_admin:
+        admin_count = facility.memberships.filter(
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+            status=FacilityMembership.Status.ACTIVE,
+        ).count()
+        if admin_count <= 1:
+            raise ValidationError("You cannot leave as the sole facility admin. Transfer ownership first.")
+
+    with transaction.atomic():
+        membership.status = FacilityMembership.Status.REVOKED
+        membership.left_at = timezone.now()
+        membership.save(update_fields=["status", "left_at"])
+        facility.hr_users.remove(actor)
+        # Reassign pending employment confirmations
+        Nurse.objects.filter(
+            employer=facility,
+            employer_confirmed_at__isnull=True,
+            employer_rejected_at__isnull=True,
+            employer_confirmed_by=actor,
+        ).update(employer_confirmed_by=None)
+        Nurse.objects.filter(
+            employer=facility,
+            employer_rejected_by=actor,
+        ).update(employer_rejected_by=None, employer_rejection_reason="")
+        _audit(facility, actor, "facility_member_left", detail=actor.email)
+    return facility
+
+
+def get_similar_facilities(facility):
+    """Return similar facilities for admin duplicate review."""
+    import difflib
+    from .models import Employer, normalize_employer_name
+
+    similar = []
+    all_facilities = Employer.objects.exclude(pk=facility.pk)
+    for other in all_facilities:
+        ratio = difflib.SequenceMatcher(
+            None, facility.normalized_name, other.normalized_name
+        ).ratio()
+        if ratio >= 0.7:
+            similar.append({
+                "id": other.pk,
+                "name": other.name,
+                "lga": other.lga,
+                "similarity": round(ratio, 2),
+            })
+    similar.sort(key=lambda x: x["similarity"], reverse=True)
+    return similar[:10]
