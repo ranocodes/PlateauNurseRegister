@@ -31,7 +31,7 @@ FRONTEND_ORIGINS = env.list(
     default=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
-        "https://plateaunurseregister.pxxlspace.cv",
+        "https://pnr.pxxlspace.cv",
     ],
 )
 RATELIMIT_IP_META_KEY = env("RATELIMIT_IP_META_KEY", default="") or None
@@ -150,8 +150,14 @@ else:
         },
     }
 
-PUBLIC_BASE_URL = env("PUBLIC_BASE_URL", default="http://localhost:8000")
-FRONTEND_BASE_URL = env("FRONTEND_BASE_URL", default="http://localhost:5173").rstrip("/")
+PUBLIC_BASE_URL = env(
+    "PUBLIC_BASE_URL",
+    default="http://localhost:8000" if DEBUG else "https://plateaunurseregister.pxxlspace.cv",
+)
+FRONTEND_BASE_URL = env(
+    "FRONTEND_BASE_URL",
+    default="http://localhost:5173" if DEBUG else "https://pnr.pxxlspace.cv",
+).rstrip("/")
 REMINDER_DAYS = env.int("REMINDER_DAYS", default=30)
 NIN_ENCRYPTION_KEY = env("NIN_ENCRYPTION_KEY", default="")
 
