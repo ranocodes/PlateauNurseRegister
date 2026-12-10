@@ -152,11 +152,11 @@ else:
 
 PUBLIC_BASE_URL = env(
     "PUBLIC_BASE_URL",
-    default="http://localhost:8000" if DEBUG else "https://plateaunurseregister.pxxlspace.cv",
-)
+    default="https://plateaunurseregister.pxxlspace.cv",
+).rstrip("/")
 FRONTEND_BASE_URL = env(
     "FRONTEND_BASE_URL",
-    default="http://localhost:5173" if DEBUG else "https://pnr.pxxlspace.cv",
+    default="https://pnr.pxxlspace.cv",
 ).rstrip("/")
 REMINDER_DAYS = env.int("REMINDER_DAYS", default=30)
 NIN_ENCRYPTION_KEY = env("NIN_ENCRYPTION_KEY", default="")
