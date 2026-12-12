@@ -1025,6 +1025,144 @@ def verify_facility_email(token):
     return facility
 
 
+def _facility_recipients(facility):
+    from .models import FacilityMembership
+
+    emails = list(
+        facility.memberships.filter(
+            status=FacilityMembership.Status.ACTIVE,
+        )
+        .exclude(user__email="")
+        .values_list("user__email", flat=True)
+    )
+    if not emails and facility.contact_email:
+        emails = [facility.contact_email]
+    return sorted({email.strip().lower() for email in emails if email})
+
+
+def resend_facility_email(actor, facility):
+    """Resend the email-verification link or the onboarding reminder."""
+    if not (is_staff_reviewer(actor) or actor.is_superuser):
+        raise PermissionDenied("Only registry staff may resend facility emails.")
+
+    recipients = _facility_recipients(facility)
+    if not recipients:
+        raise ValidationError("This facility has no email address on file.")
+
+    if facility.email_verified_at is None:
+        token = facility_email_token(facility)
+        verify_url = _facility_frontend_url(f"/facility/verify-email/{token}")
+        _send_facility_email(
+            "Verify your facility email",
+            [
+                "Hello,",
+                "",
+                f"Confirm your work email for {facility.name} using this link:",
+                verify_url,
+                "",
+                "This link expires in 7 days.",
+            ],
+            recipients,
+        )
+        event = "facility_verification_resent"
+    else:
+        dashboard_url = _facility_frontend_url("/facility/dashboard")
+        _send_facility_email(
+            f"{facility.name} onboarding reminder",
+            [
+                "Hello,",
+                "",
+                f"Your work email is verified. Continue {facility.name} onboarding here:",
+                dashboard_url,
+                "",
+                "Contact the NANNM Plateau registry if you need help.",
+            ],
+            recipients,
+        )
+        event = "facility_reminder_sent"
+
+    _audit(facility, actor, event, detail=", ".join(recipients))
+    return recipients
+
+
+def admin_save_facility(actor, payload, facility=None):
+    """Create or update a facility from the registry dashboard."""
+    from django.db import IntegrityError
+
+    from .models import Employer, normalize_employer_name
+
+    if not (is_staff_reviewer(actor) or actor.is_superuser):
+        raise PermissionDenied("Only registry staff may manage facilities.")
+
+    payload = payload or {}
+    name = (payload.get("name") or (facility.name if facility else "")).strip()
+    lga = (payload.get("lga") or (facility.lga if facility else "")).strip()
+    if not name:
+        raise ValidationError("Enter the facility name.")
+    if not lga:
+        raise ValidationError("Enter the facility LGA.")
+
+    normalized = normalize_employer_name(name)
+    duplicate = Employer.objects.filter(
+        lga=lga,
+        normalized_name=normalized,
+    ).exclude(pk=facility.pk if facility else None)
+    if duplicate.exists():
+        raise ValidationError("A facility with this name already exists in this LGA.")
+
+    fields = (
+        "type",
+        "contact_email",
+        "primary_phone",
+        "primary_contact_name",
+        "address",
+        "registration_number",
+    )
+    with transaction.atomic():
+        created = facility is None
+        if created:
+            facility = Employer(name=name, lga=lga, approved=True)
+        facility.name = name
+        facility.lga = lga
+        for field in fields:
+            if field in payload:
+                value = payload[field]
+                setattr(facility, field, value.strip() if isinstance(value, str) else value)
+        if "approved" in payload:
+            approved = bool(payload["approved"])
+            facility.approved = approved
+            if approved:
+                facility.onboarding_status = Employer.OnboardingStatus.APPROVED
+                facility.reviewed_by = actor
+                facility.reviewed_at = timezone.now()
+                facility.rejection_reason = ""
+            elif facility.onboarding_status == Employer.OnboardingStatus.APPROVED:
+                facility.onboarding_status = Employer.OnboardingStatus.PENDING_REVIEW
+        try:
+            facility.save()
+        except IntegrityError as exc:
+            raise ValidationError("A facility with this name already exists in this LGA.") from exc
+        _sync_facility_members(facility)
+        _audit(
+            facility,
+            actor,
+            "facility_created_by_admin" if created else "facility_updated_by_admin",
+        )
+    return facility
+
+
+def admin_delete_facility(actor, facility):
+    if not (is_staff_reviewer(actor) or actor.is_superuser):
+        raise PermissionDenied("Only registry staff may delete facilities.")
+    if facility.nurses.exists():
+        raise ValidationError(
+            "This facility still has nurse records. Reassign them before deleting."
+        )
+    with transaction.atomic():
+        _audit(facility, actor, "facility_deleted_by_admin", detail=facility.name)
+        facility.delete()
+
+
 def require_facility_admin(user):
     from .models import FacilityMembership
 

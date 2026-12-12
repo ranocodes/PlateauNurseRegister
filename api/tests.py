@@ -2,6 +2,7 @@ import shutil
 import tempfile
 from datetime import timedelta
 from io import BytesIO
+from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet
 from django.conf import settings
@@ -526,6 +527,11 @@ class RegistryAPITests(TestCase):
         self.assertIsNone(nurse.employer)
         self.assertEqual(nurse.practice_status, Nurse.PracticeStatus.STUDENT)
         self.assertEqual(response.data["nurse"]["practice_status"], "student")
+        photo_url = response.data["nurse"]["photo"]
+        self.assertIn("/nurse-photo/", photo_url)
+        photo_response = self.client.get(urlparse(photo_url).path)
+        self.assertEqual(photo_response.status_code, 200)
+        self.assertEqual(photo_response["Content-Type"], "image/jpeg")
 
     def test_super_admin_login_returns_super_admin_role(self):
         login = self.client.post("/api/v1/auth/token/", {
@@ -795,6 +801,74 @@ class FacilityOnboardingAPITests(TestCase):
         member = facility.memberships.get(user__email="hr@plateauspecialist.test")
         self.assertEqual(member.status, "active")
         self.assertTrue(facility.hr_users.filter(pk=member.user_id).exists())
+
+    def test_admin_can_create_update_and_delete_facility(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.reviewer).key}")
+        created = self.client.post(
+            "/api/v1/admin/facilities/",
+            {
+                "name": "Barkin Ladi General Hospital",
+                "type": "hospital",
+                "lga": "Barkin Ladi",
+                "contact_email": "info@blgh.test",
+                "primary_phone": "08031234567",
+                "approved": True,
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        facility_id = created.data["id"]
+        facility = Employer.objects.get(pk=facility_id)
+        self.assertTrue(facility.approved)
+        self.assertEqual(facility.onboarding_status, Employer.OnboardingStatus.APPROVED)
+
+        updated = self.client.patch(
+            f"/api/v1/admin/facilities/{facility_id}/",
+            {"name": "Barkin Ladi Specialist Hospital", "primary_phone": "08039876543"},
+            format="json",
+        )
+        self.assertEqual(updated.status_code, 200, updated.data)
+        facility.refresh_from_db()
+        self.assertEqual(facility.name, "Barkin Ladi Specialist Hospital")
+        self.assertEqual(facility.primary_phone, "08039876543")
+
+        deleted = self.client.delete(f"/api/v1/admin/facilities/{facility_id}/")
+        self.assertEqual(deleted.status_code, 204)
+        self.assertFalse(Employer.objects.filter(pk=facility_id).exists())
+
+    def test_delete_facility_with_nurses_is_blocked(self):
+        facility = Employer.objects.create(name="Mangu Clinic", lga="Mangu", approved=True)
+        Nurse.objects.create(
+            user=User.objects.create_user(username="facility-nurse", password="password"),
+            full_name="Facility Nurse",
+            email="facility-nurse@example.test",
+            phone="08030000001",
+            employer=facility,
+            licence_expiry=timezone.localdate() + timedelta(days=365),
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.reviewer).key}")
+        response = self.client.delete(f"/api/v1/admin/facilities/{facility.pk}/")
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertTrue(Employer.objects.filter(pk=facility.pk).exists())
+
+    def test_admin_can_resend_facility_verification_email(self):
+        facility = Employer.objects.create(
+            name="Pankshin Clinic",
+            lga="Pankshin",
+            contact_email="info@pankshin.test",
+            approved=False,
+            onboarding_status=Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION,
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.reviewer).key}")
+        before = len(mail.outbox)
+        response = self.client.post(
+            f"/api/v1/admin/facilities/{facility.pk}/",
+            {"action": "resend_email"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len(mail.outbox), before + 1)
+        self.assertIn("/facility/verify-email/", mail.outbox[-1].body)
 
     def test_claim_requires_existing_facility(self):
         legacy = Employer.objects.create(name="Legacy Clinic", lga="Jos South", approved=True)

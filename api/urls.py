@@ -21,6 +21,7 @@ urlpatterns = [
     path("admin/facilities/<int:pk>/", facility_views.admin_facility_detail, name="admin_facility_detail"),
     path("verify/<str:nanm_id>/", views.verify_nurse, name="verify_nurse"),
     path("verify/<str:nanm_id>/photo/", views.verify_nurse_photo, name="verify_nurse_photo"),
+    path("nurse-photo/<str:token>/", views.signed_nurse_photo, name="signed_nurse_photo"),
     path("cards/<str:token>/", views.card_detail, name="card_detail"),
     path("auth/token/", views.token_login, name="token_login"),
     path("auth/logout/", views.token_logout, name="token_logout"),

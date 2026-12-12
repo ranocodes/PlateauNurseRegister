@@ -1,5 +1,6 @@
 from urllib.parse import urlencode
 
+from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.urls import reverse
 from rest_framework import serializers
@@ -8,9 +9,18 @@ from registry.crypto import hash_nin
 from registry.forms import PHONE_PATTERN, _validate_upload
 from registry.models import Employer, Nurse
 
+NURSE_PHOTO_SALT = "registry.nurse.photo"
+
+
+def signed_nurse_photo_token(nurse):
+    return signing.dumps({"nurse_id": nurse.pk}, salt=NURSE_PHOTO_SALT)
+
 
 def _nurse_photo_url(obj, request=None):
-    photo_path = reverse("verify_nurse_photo", args=[obj.nanm_id])
+    if obj.nanm_id:
+        photo_path = reverse("verify_nurse_photo", args=[obj.nanm_id])
+    else:
+        photo_path = reverse("signed_nurse_photo", args=[signed_nurse_photo_token(obj)])
     version = int(obj.updated_at.timestamp() * 1_000_000)
     photo_path = f"{photo_path}?{urlencode({'v': version})}"
     if request is not None:
@@ -105,7 +115,7 @@ class NurseProfileSerializer(serializers.ModelSerializer):
         ]
 
     def get_photo(self, obj):
-        if not obj.photo or not obj.nanm_id:
+        if not obj.photo:
             return ""
         return _nurse_photo_url(obj, self.context.get("request"))
 

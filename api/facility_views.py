@@ -19,6 +19,8 @@ from registry.models import (
 from registry.services import (
     DuplicateFacility,
     accept_facility_invitation,
+    admin_delete_facility,
+    admin_save_facility,
     approve_facility,
     delete_facility_department,
     invite_facility_member,
@@ -27,6 +29,7 @@ from registry.services import (
     remove_facility_member,
     request_facility_changes,
     require_facility_admin,
+    resend_facility_email,
     revoke_facility_invitation,
     save_facility_department,
     update_facility_profile,
@@ -349,11 +352,14 @@ def accept_facility_invitation_view(request, token):
     return Response({"token": token.key, "detail": "Invitation accepted."}, status=status.HTTP_201_CREATED)
 
 
-@api_view(["GET"])
+@api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def admin_facilities(request):
     if not (is_staff_reviewer(request.user) or request.user.is_superuser):
         raise PermissionDenied
+    if request.method == "POST":
+        facility = admin_save_facility(request.user, request.data)
+        return Response(_facility_payload(facility), status=status.HTTP_201_CREATED)
     queryset = Employer.objects.prefetch_related("departments", "memberships__user").annotate(
         department_total=Count("departments", distinct=True)
     )
@@ -366,7 +372,7 @@ def admin_facilities(request):
     return Response(AdminFacilitySerializer(queryset.order_by("-created_at"), many=True).data)
 
 
-@api_view(["GET", "POST"])
+@api_view(["GET", "POST", "PATCH", "DELETE"])
 @permission_classes([IsAuthenticated])
 def admin_facility_detail(request, pk):
     if not (is_staff_reviewer(request.user) or request.user.is_superuser):
@@ -376,6 +382,12 @@ def admin_facility_detail(request, pk):
         raise NotFound("Facility not found.")
     if request.method == "GET":
         return Response(_facility_payload(facility))
+    if request.method == "PATCH":
+        facility = admin_save_facility(request.user, request.data, facility=facility)
+        return Response(_facility_payload(facility))
+    if request.method == "DELETE":
+        admin_delete_facility(request.user, facility)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     action = request.data.get("action")
     reason = (request.data.get("reason") or "").strip()
@@ -385,8 +397,13 @@ def admin_facility_detail(request, pk):
         facility = reject_facility(request.user, facility, reason)
     elif action == "request_changes":
         facility = request_facility_changes(request.user, facility, reason)
+    elif action in {"resend_email", "resend_verification"}:
+        recipients = resend_facility_email(request.user, facility)
+        payload = _facility_payload(facility)
+        payload["detail"] = f"Email sent to {', '.join(recipients)}."
+        return Response(payload)
     else:
-        raise ValidationError({"action": "Choose approve, reject, or request_changes."})
+        raise ValidationError({"action": "Choose approve, reject, request_changes, or resend_email."})
     return Response(_facility_payload(facility))
 
 

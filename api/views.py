@@ -48,6 +48,8 @@ from .serializers import (
     NurseProfileUpdateSerializer,
     NurseResubmissionSerializer,
     PublicNurseSerializer,
+    NURSE_PHOTO_SALT,
+    _nurse_photo_url,
 )
 
 
@@ -234,6 +236,38 @@ def confirm_password_reset(request, uidb64, token):
     user.save(update_fields=["password"])
     Token.objects.filter(user=user).delete()
     return Response({"detail": "Password updated. Sign in with your new password."})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def signed_nurse_photo(request, token):
+    try:
+        payload = signing.loads(token, salt=NURSE_PHOTO_SALT, max_age=60 * 60)
+        nurse = Nurse.objects.get(pk=payload["nurse_id"])
+    except (
+        KeyError,
+        Nurse.DoesNotExist,
+        signing.BadSignature,
+        signing.SignatureExpired,
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise ValidationError({"detail": "Photo link is invalid or expired."}) from exc
+    if not nurse.photo:
+        raise NotFound("Photo not found.")
+    try:
+        photo = nurse.photo.open("rb")
+    except (OSError, ValueError) as exc:
+        raise NotFound("Photo is unavailable.") from exc
+    from mimetypes import guess_type
+
+    response = FileResponse(
+        photo,
+        content_type=guess_type(nurse.photo.name)[0] or "application/octet-stream",
+    )
+    response["Cache-Control"] = "private, max-age=300"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 def _document_file_response(document):
@@ -880,11 +914,7 @@ def _nurse_admin_data(nurse, request):
         "email": nurse.email, "phone": nurse.phone, "nin_last4": nurse.nin_last4,
         "user_is_active": nurse.user.is_active if nurse.user_id else False,
         "photo_url": (
-            request.build_absolute_uri(
-                reverse("verify_nurse_photo", args=[nurse.nanm_id])
-            )
-            if nurse.photo and nurse.nanm_id
-            else ""
+            _nurse_photo_url(nurse, request) if nurse.photo else ""
         ),
         "licence_number": nurse.licence_number, "licence_expiry": nurse.licence_expiry,
         "specialty": nurse.specialty, "cadre": nurse.cadre,
