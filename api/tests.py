@@ -10,7 +10,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core import mail, signing
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from PIL import Image
 from rest_framework.authtoken.models import Token
@@ -885,3 +885,24 @@ class FacilityOnboardingAPITests(TestCase):
         legacy.refresh_from_db()
         self.assertFalse(legacy.approved)
         self.assertEqual(legacy.onboarding_status, Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION)
+
+
+class FacilityEmailVerificationTransactionTests(TransactionTestCase):
+    def test_verification_succeeds_outside_testcase_transaction(self):
+        from registry.services import facility_email_token
+
+        facility = Employer.objects.create(
+            name="Verification Clinic",
+            lga="Jos North",
+            contact_email="verify@example.test",
+            approved=False,
+            onboarding_status=Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION,
+        )
+        token = facility_email_token(facility)
+        response = APIClient().post(
+            f"/api/v1/facilities/verify-email/{token}/", {}, format="json"
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        facility.refresh_from_db()
+        self.assertIsNotNone(facility.email_verified_at)
+        self.assertEqual(facility.onboarding_status, Employer.OnboardingStatus.DRAFT)

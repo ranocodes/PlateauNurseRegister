@@ -862,6 +862,13 @@ def _refresh_facility_onboarding_status(facility, save=True):
     }:
         return facility
     if not _facility_is_complete(facility):
+        if (
+            facility.email_verified_at
+            and facility.onboarding_status == Employer.OnboardingStatus.PENDING_EMAIL_VERIFICATION
+        ):
+            facility.onboarding_status = Employer.OnboardingStatus.DRAFT
+            if save:
+                facility.save(update_fields=["onboarding_status", "normalized_name"])
         return facility
     if facility.email_verified_at:
         if facility.onboarding_status not in {
@@ -1012,16 +1019,23 @@ def verify_facility_email(token):
 
     try:
         payload = signing.loads(token, salt="facility-email-verify", max_age=60 * 60 * 24 * 7)
-        facility = Employer.objects.select_for_update().get(pk=payload["facility_id"])
-    except (signing.BadSignature, KeyError, Employer.DoesNotExist, TypeError, ValueError) as exc:
+    except (signing.BadSignature, TypeError, ValueError) as exc:
         raise ValidationError("This verification link is invalid or has expired.") from exc
 
+    facility_id = payload.get("facility_id")
+    if not facility_id:
+        raise ValidationError("This verification link is invalid or has expired.")
+
     with transaction.atomic():
+        try:
+            facility = Employer.objects.select_for_update().get(pk=facility_id)
+        except Employer.DoesNotExist as exc:
+            raise ValidationError("This verification link is invalid or has expired.") from exc
         if facility.email_verified_at is None:
             facility.email_verified_at = timezone.now()
             facility.save(update_fields=["email_verified_at", "normalized_name"])
-            _refresh_facility_onboarding_status(facility)
             _audit(facility, None, "facility_email_verified")
+        _refresh_facility_onboarding_status(facility)
     return facility
 
 
