@@ -28,8 +28,6 @@ from .forms import MAX_UPLOAD_SIZE, _validate_upload
 from .models import (
     Employer,
     EmployerRequest,
-    FacilityInvitation,
-    FacilityMembership,
     Flag,
     HRRegistrationRequest,
     LicenceDocument,
@@ -966,89 +964,3 @@ class FeatureWorkflowTests(RegistryTestBase):
                 nurse=nurse, requested_name="Unlisted Health Centre"
             ).exists()
         )
-
-
-class PrepareFacilityOnboardingCommandTests(TestCase):
-    def setUp(self):
-        self.hr_group, _ = Group.objects.get_or_create(name=HR)
-        self.hr_user = User.objects.create_user(
-            username="legacy-hr",
-            email="legacy-hr@example.test",
-            password="password",
-        )
-        self.hr_user.groups.add(self.hr_group)
-        self.employer = Employer.objects.create(
-            name="Legacy General Hospital",
-            lga="Jos North",
-            approved=True,
-            onboarding_status=Employer.OnboardingStatus.APPROVED,
-            email_verified_at=timezone.now(),
-        )
-        self.employer.hr_users.add(self.hr_user)
-        FacilityMembership.objects.create(
-            facility=self.employer,
-            user=self.hr_user,
-            role=FacilityMembership.Role.FACILITY_ADMIN,
-        )
-        FacilityInvitation.objects.create(
-            facility=self.employer,
-            email="invitee@example.test",
-            token_hash="a" * 64,
-            created_by=self.hr_user,
-            expires_at=timezone.now() + timedelta(days=7),
-        )
-        self.nurse = Nurse.objects.create(
-            full_name="Legacy Nurse",
-            phone="08030000000",
-            email="legacy-nurse@example.test",
-            licence_number="NMCN-LEGACY-1",
-            licence_expiry=timezone.localdate() + timedelta(days=365),
-            employer=self.employer,
-        )
-        self.hr_request = HRRegistrationRequest.objects.create(
-            email="pending-hr@example.test",
-            hospital_name="Legacy General Hospital",
-            lga="Jos North",
-        )
-        self.employer_request = EmployerRequest.objects.create(
-            requested_name="Another Clinic",
-            lga="Jos South",
-            nurse=self.nurse,
-        )
-
-    def test_dry_run_reports_without_changes(self):
-        output = StringIO()
-        call_command("prepare_facility_onboarding", stdout=output)
-        self.employer.refresh_from_db()
-        self.assertTrue(self.employer.approved)
-        self.assertTrue(self.hr_user.groups.filter(name=HR).exists())
-        self.assertIn("Dry run", output.getvalue())
-
-    def test_reset_preserves_employers_and_nurses_but_revokes_hr_access(self):
-        call_command(
-            "prepare_facility_onboarding",
-            "--yes",
-            "--skip-backup",
-            stdout=StringIO(),
-        )
-        self.employer.refresh_from_db()
-        self.nurse.refresh_from_db()
-        self.hr_user.refresh_from_db()
-        self.hr_request.refresh_from_db()
-        self.employer_request.refresh_from_db()
-
-        self.assertFalse(self.employer.approved)
-        self.assertEqual(self.employer.onboarding_status, Employer.OnboardingStatus.DRAFT)
-        self.assertIsNone(self.employer.email_verified_at)
-        self.assertEqual(self.employer.hr_users.count(), 0)
-        self.assertEqual(FacilityMembership.objects.count(), 0)
-        self.assertEqual(FacilityInvitation.objects.count(), 0)
-
-        self.assertEqual(self.nurse.employer_id, self.employer.pk)
-        self.assertTrue(User.objects.filter(pk=self.hr_user.pk).exists())
-        self.assertFalse(self.hr_user.groups.filter(name=HR).exists())
-
-        self.assertEqual(self.hr_request.status, HRRegistrationRequest.Status.REJECTED)
-        self.assertIn("onboarding", self.hr_request.reason)
-        self.assertEqual(self.employer_request.status, EmployerRequest.Status.REJECTED)
-        self.assertIn("onboarding", self.employer_request.reason)

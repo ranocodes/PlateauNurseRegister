@@ -16,7 +16,7 @@ The API uses Django REST Framework token authentication.
 - `token_login` returns a token in the response body.
 
 ### Common auth flow
-1. `POST /api/v1/auth/token/` with `{ "email": "user@example.com", "password": "..." }`
+1. `POST /api/v1/auth/token/` with `{ "identifier": "user@example.com", "password": "..." }`
 2. Store the returned `token`
 3. Include it in subsequent requests:
    - `Authorization: Token <token>`
@@ -392,33 +392,6 @@ Record that a nurse is not employed at the HR user's institution.
 Stream a private document belonging to a nurse associated with the HR user's
 employer. Documents outside that employer return `404`.
 
-#### `POST /api/v1/hr/register/`
-Submit an HR registration request.
-
-- Public access: yes
-- Purpose: allow an HR user to register and wait for super-admin review
-- Request body:
-
-```json
-{
-  "email": "hr@plateauhospital.test",
-  "hospital_name": "Plateau Specialist Hospital",
-  "employer_type": "hospital",
-  "lga": "Jos North",
-  "contact_email": "contact@plateauhospital.test",
-  "password": "StrongPass123!"
-}
-```
-
-Success response:
-
-```json
-{
-  "id": 10,
-  "status": "pending"
-}
-```
-
 #### `GET /api/v1/hr/employers/`
 Return approved employer choices for UI selection.
 
@@ -555,20 +528,9 @@ Super-admin access only.
 Search the latest audit events by `actor`, `action`, and `search`. Results are
 page-number paginated, 50 events per page. Super-admin access only.
 
-#### `GET|POST /api/v1/admin/employers/`
-List and create employers. Supports `search` on GET. Super-admin access only.
-
-#### `POST /api/v1/admin/employers/merge/`
-Merge a duplicate employer into a target. Super-admin access only.
-
-Request body:
-
-```json
-{ "source_id": 12, "target_id": 4 }
-```
-
-Moves nurses, HR accounts, and employer requests to the target, deletes the
-source, audits `employer_merged`, and notifies affected HR users.
+#### `/api/v1/admin/employers/` legacy routes
+These routes return `410 Gone`. Use `/api/v1/admin/facilities/` for facility
+review and management.
 
 #### `GET /api/v1/admin/employer-requests/`
 List unlisted-employer requests. Staff reviewer access. Defaults to
@@ -625,20 +587,8 @@ Valid roles: `supervisor`, `super_admin`, `hr`. `hr` requires
 `employer_ids`. Omit `password` to create an unusable password and email an
 invite link for the user to set their own.
 
-#### `GET|PATCH /api/v1/admin/employers/<pk>/`
-Retrieve or update an employer. Super-admin access only.
-
-#### `GET /api/v1/admin/hr-users/`
-List HR user accounts.
-
-#### `POST /api/v1/admin/hr-users/`
-Create a direct HR user account.
-
-#### `PATCH /api/v1/admin/hr-users/<pk>/`
-Update HR user account details.
-
-#### `DELETE /api/v1/admin/hr-users/<pk>/`
-Delete HR user account.
+#### `/api/v1/admin/employers/<pk>/` legacy route
+Returns `410 Gone`. Use `/api/v1/admin/facilities/<pk>/`.
 
 #### `GET /api/v1/admin/supervisors/`
 List supervisor accounts.
@@ -654,35 +604,32 @@ Delete a supervisor account.
 
 ---
 
-### HR registration review routes
+### Facility routes
 
-#### `GET /api/v1/admin/hr-registrations/`
-List HR applications still pending review.
+Facilities replace the retired HR registration and hospital-admin screens.
 
-#### `POST /api/v1/admin/hr-registrations/<pk>/`
-Review an HR registration request.
+- `POST /api/v1/facilities/register/` public facility onboarding.
+- `POST /api/v1/facilities/claim/` claim an existing facility record.
+- `GET /api/v1/facilities/verify-email/<token>/` verify the facility email.
+- `GET|PATCH /api/v1/facilities/me/` read or update the signed-in user's facility.
+- `GET|POST /api/v1/facilities/me/departments/` list or create departments.
+- `PATCH|DELETE /api/v1/facilities/me/departments/<pk>/` update or remove a department.
+- `GET /api/v1/facilities/me/members/` list facility members.
+- `PATCH /api/v1/facilities/me/members/<pk>/update/` change a member's role.
+- `DELETE /api/v1/facilities/me/members/<pk>/` remove a member.
+- `POST /api/v1/facilities/me/ownership/` transfer facility ownership.
+- `POST /api/v1/facilities/me/leave/` leave a facility.
+- `GET|POST /api/v1/facilities/me/invitations/` list or create invitations.
+- `DELETE /api/v1/facilities/me/invitations/<pk>/` revoke an invitation.
+- `POST /api/v1/facility-invitations/<token>/accept/` accept an invitation.
+- `GET /api/v1/admin/facilities/` staff facility review queue.
+- `GET|POST /api/v1/admin/facilities/<pk>/` facility detail and review action.
 
-Request body:
+Facility Admin and HR members sign in to `/hospital/login`. HR-only routes remain
+scoped by `Employer.hr_users` and `FacilityMembership`.
 
-```json
-{
-  "action": "approve",
-  "reason": "Optional rejection reason"
-}
-```
-
-Valid actions:
-- `approve`
-- `reject`
-
-On approve:
-- Employer is created or fetched
-- HR user is created/attached to the employer
-- Request status is set to `approved`
-
-On reject:
-- Request status is set to `rejected`
-- Optional reason is stored
+The retired `POST /api/v1/hr/register/`, `GET|POST /api/v1/admin/hr-registrations/`,
+and `/api/v1/admin/hr-users/` routes return `410 Gone`.
 
 ---
 
@@ -768,8 +715,8 @@ Examples:
 5. `GET /api/v1/admin/summary/` for supervisor/admin dashboard
 6. `POST /api/v1/nurse/renew/` for renewal flow
 7. `GET /api/v1/verify/<nanm_id>/` for public verification
-8. `POST /api/v1/hr/register/` for HR registration
-9. `POST /api/v1/admin/hr-registrations/<pk>/` for staff review
+8. `POST /api/v1/facilities/register/` for facility onboarding
+9. `GET /api/v1/admin/facilities/` for staff facility review
 
 ---
 

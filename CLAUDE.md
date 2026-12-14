@@ -49,8 +49,10 @@ python manage.py runserver
 # Tests
 python manage.py test
 
-# Expiry reminders
+# Reminders and local demo data
 python manage.py send_expiry_reminders
+python manage.py send_onboarding_reminders
+python manage.py seed_demo_accounts
 
 # Validation before committing
 python manage.py check
@@ -73,7 +75,7 @@ registry/                # Core domain app
   views.py               # Frontend redirects and protected media/document views
   services.py            # Approve, reject, flag, suspend, revoke, renew, status
   urls.py
-  management/commands/   # setup_groups, send_expiry_reminders
+  management/commands/   # setup_groups, send_expiry_reminders, send_onboarding_reminders, seed_demo_accounts
   tests.py
 api/                     # DRF serializers, views, URLs, middleware, tests
 templates/               # Django admin review confirmation

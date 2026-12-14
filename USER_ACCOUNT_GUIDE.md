@@ -1,7 +1,7 @@
 # User account guide
 
-The registry has four account types: Super Admin, Supervisor, Hospital HR, and
-Nurse. Public verification does not require an account.
+The registry has five account types: Super Admin, Supervisor, Facility Admin,
+HR, and Nurse. Public verification does not require an account.
 
 ## Initial setup
 
@@ -40,36 +40,31 @@ create a separate account for each administrator.
 The portal creates the account with the Supervisor role and reviewer
 permissions. Supervisors sign in at `/admin/login`.
 
-## Hospital HR
+## Hospital HR and Facility Admin
 
-Use either flow:
+Facilities self-register and manage their own team:
 
-**Administrator-created account**
+1. The facility's first user opens `/facility/register`, completes the
+   onboarding wizard, verifies the facility email, and chooses a password.
+2. A Supervisor or Super Admin reviews the facility under
+   **Admin → Facilities** (`/admin/facilities`).
+3. Once approved, the first user becomes the Facility Admin and signs in at
+   `/hospital/login`.
+4. The Facility Admin adds HR colleagues from **Facility → Members**
+   (`/hr/facility`) or invites them by email. Invited users choose their own
+   password through the invitation link.
 
-1. Sign in as a Super Admin and open **Admin → HR users** (`/admin/hr-users`).
-2. Choose **Add HR account** and enter the HR user's name, work email,
-   temporary password (at least 12 characters), and employer details.
-3. The portal creates and approves the employer, links the HR account, and
-   assigns the HR role. Send the temporary password securely and ask the user
-   to change it after signing in.
-
-**HR registration request**
-
-1. The HR user submits `/hospital/register` with work email, employer details,
-   and a private password they choose.
-2. A Supervisor or Super Admin reviews the request under
-   **Admin → HR users → Registration review**.
-3. Approval creates or links the employer and activates the HR account.
-
-Hospital HR users sign in at `/hospital/login`.
+Facility Admins and HR users both sign in at `/hospital/login`. Facility Admins
+can edit the facility profile, departments, and members; HR users can review
+nurses and confirm employment.
 
 ## Nurse
 
 1. The nurse opens `/nurse/register` and submits email, password, personal and
    licence details, identity documents, and employer information.
-2. If the employer is not listed, the nurse can enter its name for review, or a
-   Super Admin can add the employer first under **Admin → Hospitals**
-   (`/admin/hospitals`).
+2. If the facility is not listed, the nurse can request it during
+   registration. A Supervisor or Super Admin approves facilities under
+   **Admin → Facilities** (`/admin/facilities`).
 3. Registration creates the nurse's sign-in account and a pending nurse record.
    A Supervisor or Super Admin reviews the record before approval.
 
@@ -78,8 +73,10 @@ record; do not create a separate staff-group account for a nurse.
 
 ## Access and credential handling
 
-- Use the portal account-management screens for HR and Supervisor accounts so
-  roles, employer links, and audit events are set correctly.
+- Use the portal account-management screens for Supervisor and facility team
+  accounts so roles, facility links, and audit events are set correctly.
+- For local evaluation, run `python manage.py seed_demo_accounts` against a
+  local SQLite database and see `DEMO_LOGIN_GUIDE.md`.
 - Do not create shared accounts or reuse temporary passwords.
 - Never send passwords in email or store them in this guide. Use a secure
   channel for temporary credentials and have each user change their password.

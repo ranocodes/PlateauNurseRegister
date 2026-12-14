@@ -35,7 +35,23 @@ The portal opens at `http://localhost:5173/`; the API runs at
 ## Account creation
 
 Follow [USER_ACCOUNT_GUIDE.md](./USER_ACCOUNT_GUIDE.md) to create the initial
-super administrator and provision supervisor, hospital HR, and nurse accounts.
+super administrator and provision supervisor, facility team, and nurse accounts.
+
+For local evaluation, seed one account per role plus a demo facility:
+
+```bash
+export DATABASE_URL=sqlite:////home/albasheer/Desktop/Silicon\ Plateau/db.sqlite3
+export DJANGO_DEBUG=True
+python manage.py migrate
+python manage.py flush --noinput
+python manage.py setup_groups
+python manage.py seed_demo_accounts
+```
+
+The gitignored `.demo-credentials` file lists the accounts and current demo
+password. See [DEMO_LOGIN_GUIDE.md](./DEMO_LOGIN_GUIDE.md). The current hosted
+demo has also been reset to these accounts; never place real nurse data on it
+while demo credentials remain active.
 
 ## Email
 

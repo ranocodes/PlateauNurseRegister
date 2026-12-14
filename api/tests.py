@@ -387,10 +387,10 @@ class RegistryAPITests(TestCase):
         self.assertIsNotNone(activity.data["documents"][0]["read_at"])
         self.assertIsNotNone(activity.data["notifications"][0]["read_at"])
 
-    def test_admin_can_manage_employers_export_and_paginate_nurses(self):
+    def test_legacy_employer_management_is_gone_and_nurse_export_works(self):
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.admin).key}")
 
-        created = self.client.post(
+        legacy = self.client.post(
             "/api/v1/admin/employers/",
             {
                 "name": "New Registry Hospital",
@@ -401,14 +401,8 @@ class RegistryAPITests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(created.status_code, 201, created.data)
-        edited = self.client.patch(
-            f"/api/v1/admin/employers/{created.data['id']}/",
-            {"lga": "Jos North"},
-            format="json",
-        )
-        self.assertEqual(edited.status_code, 200, edited.data)
-        self.assertEqual(edited.data["lga"], "Jos North")
+        self.assertEqual(legacy.status_code, 410, legacy.data)
+        self.assertEqual(legacy.data["replacement"], "/api/v1/admin/facilities/")
 
         page = self.client.get("/api/v1/admin/nurses/", {"page": 1})
         self.assertEqual(page.status_code, 200)
@@ -420,7 +414,7 @@ class RegistryAPITests(TestCase):
         self.assertTrue(exported["Content-Type"].startswith("text/csv"))
 
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.hr).key}")
-        self.assertEqual(self.client.get("/api/v1/admin/employers/").status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/admin/employers/").status_code, 410)
         self.assertEqual(self.client.get("/api/v1/admin/nurses/export/").status_code, 403)
 
     def test_admin_nurse_list_handles_record_without_employer(self):

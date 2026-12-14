@@ -1,3 +1,7 @@
+> Historical design notes. Current scope and behavior live in the PRD, the
+> user account guide, and the API handoff. Facility onboarding replaced the old
+> HR registration and hospital-admin flows described below.
+
 # Feature Proposals
 
 Status: **implemented** (backend + portal).  

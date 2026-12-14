@@ -228,3 +228,6 @@ media/
 staticfiles/
 
 backups/
+
+# Local demo credentials
+.demo-credentials
