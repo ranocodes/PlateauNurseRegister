@@ -29,6 +29,7 @@ from registry.services import (
     remove_facility_member,
     request_facility_changes,
     require_facility_admin,
+    require_facility_member,
     resend_facility_email,
     revoke_facility_invitation,
     save_facility_department,
@@ -71,6 +72,7 @@ class FacilitySerializer(serializers.ModelSerializer):
     members = serializers.SerializerMethodField()
     invitations = serializers.SerializerMethodField()
     can_access_nurse_data = serializers.BooleanField(source="approved", read_only=True)
+    is_facility_admin = serializers.SerializerMethodField()
 
     class Meta:
         model = Employer
@@ -79,18 +81,35 @@ class FacilitySerializer(serializers.ModelSerializer):
             "primary_phone", "primary_contact_name", "registration_number",
             "email_domain", "email_verified_at", "onboarding_status",
             "onboarding_completed_at", "approved", "can_access_nurse_data",
-            "rejection_reason", "reviewed_at", "created_at",
+            "is_facility_admin", "rejection_reason", "reviewed_at", "created_at",
             "departments", "members", "invitations",
         ]
         read_only_fields = fields
 
+    def _actor_is_facility_admin(self, obj):
+        actor = self.context.get("actor")
+        if not actor or not actor.is_authenticated:
+            return False
+        return obj.memberships.filter(
+            user=actor,
+            status=FacilityMembership.Status.ACTIVE,
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+        ).exists()
+
+    def get_is_facility_admin(self, obj):
+        return self._actor_is_facility_admin(obj)
+
     def get_members(self, obj):
+        if not self._actor_is_facility_admin(obj):
+            return []
         members = obj.memberships.select_related("user").filter(
             status=FacilityMembership.Status.ACTIVE
         )
         return FacilityMemberSerializer(members, many=True).data
 
     def get_invitations(self, obj):
+        if not self._actor_is_facility_admin(obj):
+            return []
         rows = obj.invitations.filter(status=FacilityInvitation.Status.PENDING)
         return FacilityInvitationSerializer(rows, many=True).data
 
@@ -155,17 +174,18 @@ class FacilityClaimSerializer(FacilityRegistrationSerializer):
     claim_facility_id = serializers.IntegerField(required=True)
 
 
-def _facility_payload(facility):
+def _facility_payload(facility, actor=None):
     facility = Employer.objects.prefetch_related(
         "departments", "memberships__user", "invitations"
     ).get(pk=facility.pk)
-    return FacilitySerializer(facility).data
+    return FacilitySerializer(facility, context={"actor": actor}).data
 
 
 def _register_response(facility, user, created=True):
     token, _ = Token.objects.get_or_create(user=user)
+    payload = _facility_payload(facility, actor=user)
     return Response(
-        {"token": token.key, "facility": _facility_payload(facility)},
+        {"token": token.key, "facility": payload},
         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
     )
 
@@ -238,11 +258,10 @@ def verify_facility_email_view(request, token):
 @permission_classes([IsAuthenticated])
 def facility_me(request):
     if request.method == "PATCH":
-        membership = require_facility_admin(request.user)
         serializer = FacilityProfileUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         facility = update_facility_profile(request.user, serializer.validated_data)
-        return Response(_facility_payload(facility))
+        return Response(_facility_payload(facility, actor=request.user))
 
     membership = FacilityMembership.objects.select_related("facility").filter(
         user=request.user,
@@ -250,13 +269,13 @@ def facility_me(request):
     ).first()
     if membership is None:
         raise PermissionDenied("You are not attached to a facility.")
-    return Response(_facility_payload(membership.facility))
+    return Response(_facility_payload(membership.facility, actor=request.user))
 
 
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def facility_departments(request):
-    membership = require_facility_admin(request.user)
+    membership = require_facility_member(request.user)
     if request.method == "GET":
         rows = membership.facility.departments.all()
         return Response(FacilityDepartmentSerializer(rows, many=True).data)
@@ -272,7 +291,7 @@ def facility_department_detail(request, pk):
     department = FacilityDepartment.objects.filter(pk=pk).first()
     if department is None:
         raise NotFound("Department not found.")
-    membership = require_facility_admin(request.user)
+    membership = require_facility_member(request.user)
     if department.facility_id != membership.facility_id:
         raise PermissionDenied("This department does not belong to your facility.")
     if request.method == "DELETE":
@@ -287,18 +306,12 @@ def facility_department_detail(request, pk):
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def facility_members(request):
-    membership = FacilityMembership.objects.select_related("facility").filter(
-        user=request.user,
-        status=FacilityMembership.Status.ACTIVE,
-    ).first()
-    if membership is None:
-        raise PermissionDenied("You are not attached to a facility.")
+    membership = require_facility_admin(request.user)
     if request.method == "GET":
         rows = membership.facility.memberships.select_related("user").filter(
             status=FacilityMembership.Status.ACTIVE
         )
         return Response(FacilityMemberSerializer(rows, many=True).data)
-    require_facility_admin(request.user)
     invitation = invite_facility_member(
         request.user,
         request.data.get("email", ""),
@@ -399,7 +412,7 @@ def admin_facility_detail(request, pk):
         facility = request_facility_changes(request.user, facility, reason)
     elif action in {"resend_email", "resend_verification"}:
         recipients = resend_facility_email(request.user, facility)
-        payload = _facility_payload(facility)
+        payload = _facility_payload(facility, actor=request.user)
         payload["detail"] = f"Email sent to {', '.join(recipients)}."
         return Response(payload)
     else:

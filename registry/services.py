@@ -1177,6 +1177,22 @@ def admin_delete_facility(actor, facility):
         facility.delete()
 
 
+def require_facility_member(user):
+    from .models import FacilityMembership
+
+    membership = (
+        FacilityMembership.objects.select_related("facility")
+        .filter(
+            user=user,
+            status=FacilityMembership.Status.ACTIVE,
+        )
+        .first()
+    )
+    if membership is None:
+        raise PermissionDenied("You are not attached to a facility.")
+    return membership
+
+
 def require_facility_admin(user):
     from .models import FacilityMembership
 
@@ -1197,13 +1213,8 @@ def require_facility_admin(user):
 def update_facility_profile(actor, payload):
     from .models import Employer
 
-    membership = require_facility_admin(actor)
+    membership = require_facility_member(actor)
     facility = membership.facility
-    if facility.onboarding_status in {
-        Employer.OnboardingStatus.APPROVED,
-        Employer.OnboardingStatus.REJECTED,
-    }:
-        raise ValidationError("Approved or rejected facilities cannot be edited here. Contact the registry.")
 
     with transaction.atomic():
         for field in (
@@ -1213,7 +1224,10 @@ def update_facility_profile(actor, payload):
             if field in payload:
                 value = payload[field]
                 setattr(facility, field, value.strip() if isinstance(value, str) else value)
-        if facility.onboarding_status == Employer.OnboardingStatus.CHANGES_REQUESTED:
+        if facility.onboarding_status in {
+            Employer.OnboardingStatus.CHANGES_REQUESTED,
+            Employer.OnboardingStatus.REJECTED,
+        }:
             facility.onboarding_status = Employer.OnboardingStatus.PENDING_REVIEW
             facility.rejection_reason = ""
         facility.save()
@@ -1225,7 +1239,7 @@ def update_facility_profile(actor, payload):
 def save_facility_department(actor, department=None, payload=None):
     from .models import FacilityDepartment
 
-    membership = require_facility_admin(actor)
+    membership = require_facility_member(actor)
     facility = membership.facility
     payload = payload or {}
     name = (payload.get("name") or "").strip()
@@ -1244,7 +1258,7 @@ def save_facility_department(actor, department=None, payload=None):
 
 
 def delete_facility_department(actor, department):
-    membership = require_facility_admin(actor)
+    membership = require_facility_member(actor)
     if department.facility_id != membership.facility_id:
         raise PermissionDenied("This department does not belong to your facility.")
     department.delete()

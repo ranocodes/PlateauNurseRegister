@@ -16,7 +16,7 @@ from PIL import Image
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from registry.models import Employer, HRRegistrationRequest, LicenceDocument, Nurse
+from registry.models import Employer, FacilityMembership, HRRegistrationRequest, LicenceDocument, Nurse
 
 User = get_user_model()
 TEST_KEY = Fernet.generate_key().decode()
@@ -693,6 +693,77 @@ class FacilityOnboardingAPITests(TestCase):
         self.assertFalse(facility.hr_users.filter(pk=admin.pk).exists())
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn("/facility/verify-email/", mail.outbox[0].body)
+
+    def test_hr_shares_facility_editing_but_has_no_staff_access(self):
+        registration = self.client.post(
+            "/api/v1/facilities/register/", self.registration_payload(), format="json"
+        )
+        facility = Employer.objects.get(pk=registration.data["facility"]["id"])
+        self.assertTrue(registration.data["facility"]["is_facility_admin"])
+        self.assertEqual(len(registration.data["facility"]["members"]), 1)
+
+        hr_user = User.objects.create_user(
+            username="facility-hr@example.test",
+            email="facility-hr@example.test",
+            password="strong-pass-123",
+        )
+        FacilityMembership.objects.create(
+            facility=facility,
+            user=hr_user,
+            role=FacilityMembership.Role.HR,
+            status=FacilityMembership.Status.ACTIVE,
+        )
+        hr_token, _ = Token.objects.get_or_create(user=hr_user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {hr_token}")
+
+        facility_response = self.client.get("/api/v1/facilities/me/")
+        self.assertEqual(facility_response.status_code, 200)
+        self.assertFalse(facility_response.data["is_facility_admin"])
+        self.assertEqual(facility_response.data["members"], [])
+        self.assertEqual(facility_response.data["invitations"], [])
+
+        profile = self.client.patch(
+            "/api/v1/facilities/me/",
+            {"address": "2 HR Road, Jos"},
+            format="json",
+        )
+        self.assertEqual(profile.status_code, 200, profile.data)
+        department = self.client.post(
+            "/api/v1/facilities/me/departments/",
+            {"name": "HR Ward", "kind": "ward"},
+            format="json",
+        )
+        self.assertEqual(department.status_code, 201, department.data)
+
+        self.assertEqual(self.client.get("/api/v1/facilities/me/members/").status_code, 403)
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/facilities/me/invitations/",
+                {"email": "another-hr@example.test"},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+    def test_admin_can_edit_approved_facility(self):
+        registration = self.client.post(
+            "/api/v1/facilities/register/", self.registration_payload(), format="json"
+        )
+        facility = Employer.objects.get(pk=registration.data["facility"]["id"])
+        facility.approved = True
+        facility.onboarding_status = Employer.OnboardingStatus.APPROVED
+        facility.email_verified_at = timezone.now()
+        facility.save(update_fields=["approved", "onboarding_status", "email_verified_at"])
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {registration.data['token']}")
+        response = self.client.patch(
+            "/api/v1/facilities/me/",
+            {"address": "3 Updated Road, Jos"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        facility.refresh_from_db()
+        self.assertEqual(facility.address, "3 Updated Road, Jos")
+        self.assertEqual(facility.onboarding_status, Employer.OnboardingStatus.APPROVED)
 
     def test_duplicate_registration_returns_claim_target(self):
         first = self.client.post("/api/v1/facilities/register/", self.registration_payload(), format="json")
