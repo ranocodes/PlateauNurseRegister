@@ -1,4 +1,5 @@
 import secrets
+from datetime import timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
@@ -345,10 +346,12 @@ def _send_email_safe(subject, message, recipients):
 
     try:
         send_mail(subject, message, None, recipients, fail_silently=False)
+        return True
     except Exception:
         logging.getLogger(__name__).exception(
             "Failed to send email to %s", ", ".join(recipients)
         )
+        return False
 
 
 def _invite_url(user):
@@ -837,20 +840,120 @@ def _facility_frontend_url(path):
     return f"{origins[0].rstrip('/')}{path}"
 
 
-def _facility_is_complete(facility):
+def facility_onboarding_missing_fields(facility):
     from .models import FacilityDepartment
 
-    return bool(
-        facility.name
-        and facility.type
-        and facility.lga
-        and facility.contact_email
-        and facility.address
-        and facility.primary_phone
-        and facility.registration_number
-        and facility.primary_contact_name
-        and FacilityDepartment.objects.filter(facility=facility, is_active=True).exists()
+    checks = [
+        ("name", "Hospital name"),
+        ("type", "Facility type"),
+        ("lga", "Local government area"),
+        ("contact_email", "Hospital email"),
+        ("address", "Street address"),
+        ("primary_phone", "Primary phone"),
+        ("registration_number", "Registration number"),
+        ("primary_contact_name", "Primary contact name"),
+    ]
+    missing = [label for field, label in checks if not getattr(facility, field, "")]
+    if not FacilityDepartment.objects.filter(facility=facility, is_active=True).exists():
+        missing.append("At least one department or ward")
+    return missing
+
+
+def _facility_is_complete(facility):
+    return not facility_onboarding_missing_fields(facility)
+
+
+def send_facility_onboarding_reminder(facility, now=None):
+    """Email facility admins when onboarding stays incomplete for five days."""
+    from django.conf import settings
+    from django.db.models import Q
+
+    from .models import Employer, FacilityMembership
+
+    now = now or timezone.now()
+    threshold = now - timedelta(days=5)
+
+    if facility.approved or facility.onboarding_status == Employer.OnboardingStatus.APPROVED:
+        return False
+    if not facility_onboarding_missing_fields(facility):
+        return False
+    if (
+        facility.onboarding_reminder_sent_at
+        and facility.onboarding_reminder_sent_at > threshold
+    ):
+        return False
+    if facility.onboarding_reminder_sent_at is None and facility.created_at > threshold:
+        return False
+
+    recipients = list(
+        FacilityMembership.objects.filter(
+            facility=facility,
+            status=FacilityMembership.Status.ACTIVE,
+            role=FacilityMembership.Role.FACILITY_ADMIN,
+            user__email__gt="",
+        )
+        .values_list("user__email", flat=True)
+        .distinct()
     )
+    if not recipients and facility.contact_email:
+        recipients = [facility.contact_email]
+    if not recipients:
+        return False
+
+    previous_sent_at = facility.onboarding_reminder_sent_at
+    claimed = (
+        Employer.objects.filter(pk=facility.pk, approved=False)
+        .filter(
+            Q(onboarding_reminder_sent_at__isnull=True, created_at__lte=threshold)
+            | Q(onboarding_reminder_sent_at__lte=threshold)
+        )
+        .update(onboarding_reminder_sent_at=now)
+    )
+    if not claimed:
+        return False
+
+    facility.onboarding_reminder_sent_at = now
+    missing = facility_onboarding_missing_fields(facility)
+    missing_text = "\n".join(f"- {item}" for item in missing)
+    completion_url = f"{settings.FRONTEND_BASE_URL.rstrip('/')}/hr/facility"
+    sent = _send_email_safe(
+        "Finish setting up your hospital on the Plateau nurse registry",
+        "\n".join(
+            [
+                "Hello,",
+                "",
+                f"{facility.name} has not completed onboarding on the Plateau nurse registry.",
+                "",
+                "Still needed:",
+                missing_text,
+                "",
+                f"Sign in and finish your facility setup: {completion_url}",
+                "",
+                "This reminder repeats every five days until the facility is approved.",
+            ]
+        ),
+        recipients,
+    )
+    if not sent:
+        Employer.objects.filter(
+            pk=facility.pk, onboarding_reminder_sent_at=now
+        ).update(onboarding_reminder_sent_at=previous_sent_at)
+        facility.onboarding_reminder_sent_at = previous_sent_at
+        return False
+    return True
+
+
+def send_facility_onboarding_reminder_for_user(user, now=None):
+    from .models import FacilityMembership
+
+    membership = (
+        FacilityMembership.objects.select_related("facility")
+        .filter(user=user, status=FacilityMembership.Status.ACTIVE)
+        .first()
+    )
+    if membership is None:
+        return False
+    return send_facility_onboarding_reminder(membership.facility, now=now)
 
 
 def _refresh_facility_onboarding_status(facility, save=True):
@@ -1245,8 +1348,16 @@ def save_facility_department(actor, department=None, payload=None):
     name = (payload.get("name") or "").strip()
     if not name:
         raise ValidationError("Enter a department or ward name.")
+    from .models import normalize_employer_name
+
+    duplicate = facility.departments.filter(normalized_name=normalize_employer_name(name))
+    if department is not None:
+        duplicate = duplicate.exclude(pk=department.pk)
+    if duplicate.exists():
+        raise ValidationError("This department or ward already exists.")
     with transaction.atomic():
-        if department is None:
+        created = department is None
+        if created:
             department = FacilityDepartment(facility=facility)
         department.name = name
         department.kind = payload.get("kind") or FacilityDepartment.Kind.DEPARTMENT
@@ -1254,6 +1365,12 @@ def save_facility_department(actor, department=None, payload=None):
             department.is_active = bool(payload["is_active"])
         department.save()
         _refresh_facility_onboarding_status(facility)
+        _audit(
+            facility,
+            actor,
+            "facility_department_added" if created else "facility_department_updated",
+            detail=name,
+        )
     return department
 
 
@@ -1261,8 +1378,10 @@ def delete_facility_department(actor, department):
     membership = require_facility_member(actor)
     if department.facility_id != membership.facility_id:
         raise PermissionDenied("This department does not belong to your facility.")
+    name = department.name
     department.delete()
     _refresh_facility_onboarding_status(membership.facility)
+    _audit(membership.facility, actor, "facility_department_deleted", detail=name)
     return membership.facility
 
 

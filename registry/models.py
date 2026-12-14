@@ -46,6 +46,7 @@ class Employer(models.Model):
     email_domain = models.CharField(max_length=255, blank=True)
     email_verified_at = models.DateTimeField(null=True, blank=True)
     onboarding_completed_at = models.DateTimeField(null=True, blank=True)
+    onboarding_reminder_sent_at = models.DateTimeField(null=True, blank=True)
     reviewed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

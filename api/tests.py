@@ -734,6 +734,19 @@ class FacilityOnboardingAPITests(TestCase):
             format="json",
         )
         self.assertEqual(department.status_code, 201, department.data)
+        duplicate = self.client.post(
+            "/api/v1/facilities/me/departments/",
+            {"name": "hr ward", "kind": "ward"},
+            format="json",
+        )
+        self.assertEqual(duplicate.status_code, 400, duplicate.data)
+        edited = self.client.patch(
+            f"/api/v1/facilities/me/departments/{department.data['id']}/",
+            {"name": "HR Annex", "kind": "department"},
+            format="json",
+        )
+        self.assertEqual(edited.status_code, 200, edited.data)
+        self.assertEqual(edited.data["name"], "HR Annex")
 
         self.assertEqual(self.client.get("/api/v1/facilities/me/members/").status_code, 403)
         self.assertEqual(
@@ -744,6 +757,36 @@ class FacilityOnboardingAPITests(TestCase):
             ).status_code,
             403,
         )
+
+    def test_incomplete_onboarding_reminder_repeats_every_five_days(self):
+        from registry.services import send_facility_onboarding_reminder
+
+        registration = self.client.post(
+            "/api/v1/facilities/register/", self.registration_payload(), format="json"
+        )
+        facility = Employer.objects.get(pk=registration.data["facility"]["id"])
+        Employer.objects.filter(pk=facility.pk).update(
+            created_at=timezone.now() - timedelta(days=6)
+        )
+        facility.refresh_from_db()
+        mail.outbox = []
+
+        self.assertTrue(send_facility_onboarding_reminder(facility))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["ada@plateauspecialist.test"])
+        self.assertIn("/hr/facility", mail.outbox[0].body)
+        facility.refresh_from_db()
+        self.assertIsNotNone(facility.onboarding_reminder_sent_at)
+
+        self.assertFalse(send_facility_onboarding_reminder(facility))
+        self.assertEqual(len(mail.outbox), 1)
+
+        Employer.objects.filter(pk=facility.pk).update(
+            onboarding_reminder_sent_at=timezone.now() - timedelta(days=6)
+        )
+        facility.refresh_from_db()
+        self.assertTrue(send_facility_onboarding_reminder(facility))
+        self.assertEqual(len(mail.outbox), 2)
 
     def test_admin_can_edit_approved_facility(self):
         registration = self.client.post(

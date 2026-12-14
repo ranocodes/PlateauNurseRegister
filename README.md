@@ -45,6 +45,10 @@ Gmail, set `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` (a Google App Password), and
 URL. For another provider, configure the corresponding SMTP host and TLS
 settings.
 
+Schedule `python manage.py send_expiry_reminders` and
+`python manage.py send_onboarding_reminders` daily from cron. Onboarding
+reminders self-limit to one message per facility every five days.
+
 ## Validation
 
 ```bash

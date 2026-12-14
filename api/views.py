@@ -319,6 +319,12 @@ def token_login(request):
     if not user:
         return Response({"detail": "Invalid email or password."}, status=status.HTTP_400_BAD_REQUEST)
     token, _ = Token.objects.get_or_create(user=user)
+    try:
+        from registry.services import send_facility_onboarding_reminder_for_user
+
+        send_facility_onboarding_reminder_for_user(user)
+    except Exception:
+        pass
     return Response({"token": token.key, "access": token.key})
 
 

@@ -73,6 +73,7 @@ class FacilitySerializer(serializers.ModelSerializer):
     invitations = serializers.SerializerMethodField()
     can_access_nurse_data = serializers.BooleanField(source="approved", read_only=True)
     is_facility_admin = serializers.SerializerMethodField()
+    onboarding_missing = serializers.SerializerMethodField()
 
     class Meta:
         model = Employer
@@ -81,7 +82,7 @@ class FacilitySerializer(serializers.ModelSerializer):
             "primary_phone", "primary_contact_name", "registration_number",
             "email_domain", "email_verified_at", "onboarding_status",
             "onboarding_completed_at", "approved", "can_access_nurse_data",
-            "is_facility_admin", "rejection_reason", "reviewed_at", "created_at",
+            "is_facility_admin", "onboarding_missing", "rejection_reason", "reviewed_at", "created_at",
             "departments", "members", "invitations",
         ]
         read_only_fields = fields
@@ -98,6 +99,11 @@ class FacilitySerializer(serializers.ModelSerializer):
 
     def get_is_facility_admin(self, obj):
         return self._actor_is_facility_admin(obj)
+
+    def get_onboarding_missing(self, obj):
+        from registry.services import facility_onboarding_missing_fields
+
+        return facility_onboarding_missing_fields(obj)
 
     def get_members(self, obj):
         if not self._actor_is_facility_admin(obj):
